@@ -1,0 +1,126 @@
+name: Build APK
+
+# Applies patches/tvhome-features.patch to the checkout, then builds the release APK (assembleRelease), signs it and keeps it as
+# a download on the run's page. Push a tag such as v3.6.1 to attach the APK to a GitHub release as well.
+# ci.yml is separate: it runs the unit tests, lint and the APK size gate on the plain source.
+on:
+  workflow_dispatch:
+    inputs:
+      apply_patch:
+        description: "Apply patches/tvhome-features.patch before building (turn off to build the plain source)"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # a tag run creates or updates the release for that tag
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PATCH_FILE: patches/tvhome-features.patch
+
+jobs:
+  apk:
+    name: patch + assembleRelease + sign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Apply the feature patch
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_patch }}
+        run: |
+          test -f "$PATCH_FILE" || { echo "::error::$PATCH_FILE is missing"; exit 1; }
+          if git apply --check "$PATCH_FILE" 2>/dev/null; then
+            git apply --whitespace=nowarn "$PATCH_FILE"
+            echo "patch applied: $(git apply --numstat "$PATCH_FILE" | wc -l) files"
+            echo "patch applied ($PATCH_FILE)" >> "$GITHUB_STEP_SUMMARY"
+          elif git apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
+            echo "The patch is already in this source; building as it is."
+            echo "patch already in the source" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::$PATCH_FILE does not apply to this source (upstream changed the files it touches?)"
+            git apply --check "$PATCH_FILE"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platforms;android-34 build-tools;34.0.0
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+
+      - name: Build the release APK
+        working-directory: launcher
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Sign the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # Nếu keystore có mật khẩu riêng, thêm secret KEYSTORE_PASSWORD và đổi thành ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          out=launcher/app/build/outputs/apk/release
+          in=$(ls "$out"/app-release-unsigned.apk "$out"/app-release.apk 2>/dev/null | head -n1)
+          test -f "$in" || { echo "::error::no release APK found in $out"; exit 1; }
+
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          ks="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$ks"
+
+          "$bt/zipalign" -f -p 4 "$in" "$out/app-aligned.apk"
+          "$bt/apksigner" sign \
+            --ks "$ks" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$out/app-signed.apk" \
+            "$out/app-aligned.apk"
+          "$bt/apksigner" verify --verbose "$out/app-signed.apk"
+
+          rm -f "$ks"
+
+      - name: Name the APK
+        id: apk
+        run: |
+          src=launcher/app/build/outputs/apk/release/app-signed.apk
+          test -f "$src" || { echo "::error::$src was not built"; exit 1; }
+          version=$(grep -oP "versionName '\K[^']+" launcher/app/build.gradle)
+          name="tvhome-${version}-${GITHUB_SHA::7}.apk"
+          mkdir -p dist
+          cp "$src" "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+          size=$(stat -c %s "dist/$name")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "### $name" >> "$GITHUB_STEP_SUMMARY"
+          echo "size: $((size / 1024)) KB" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256: $(cut -d' ' -f1 "dist/$name.sha256")" >> "$GITHUB_STEP_SUMMARY"
+          echo "release APK: $((size / 1024)) KB"
+
+      - name: Keep the APK as a download
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach it to the release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.apk.outputs.name }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" "dist/$APK" "dist/$APK.sha256" --clobber
