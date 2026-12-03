@@ -5,7 +5,7 @@ name: Build APK
 # size gate; this one only builds and publishes.
 on:
   workflow_dispatch:
-  inputs:
+   inputs:
       patch_dir:
         description: "Thư mục chứa patch"
         default: "patches"
@@ -43,7 +43,8 @@ jobs:
             else
               git apply --3way --ignore-whitespace "$p"
             fi
-          done      
+          done
+          
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
