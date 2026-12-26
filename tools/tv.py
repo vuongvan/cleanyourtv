@@ -195,6 +195,16 @@ def address_problem(raw):
         return "that is a URL, not the TV's address"
     if "/" in raw:
         return "that is a path, not the TV's address"
+    # A bracketed IPv6 address has to close its bracket, and only `:port` may follow it: split_host_port()
+    # let `[fe80::1` go to the lookup as a host name named with the bracket, and dropped an x and the port
+    # in `[fe80::1]x:5877`, asking `[fe80::1]` on 5555. Both were mistakes in the argument, reported against
+    # the TV and its network. tools/adb-closed.py and tools/philips-api.py name the same two shapes (#4377,
+    # #4385).
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1 or (raw[end + 1:] and not raw[end + 1:].startswith(":")):
+            return ("that is not the TV's address: an IPv6 address goes in brackets, closed, with only "
+                    "a port after them, e.g. TV_HOST=[2001:db8::1]:5555")
     return None
 
 
@@ -267,8 +277,15 @@ def get_signer():
         restrict(KEY)
     with open(KEY) as f:
         priv = f.read()
-    with open(KEY + ".pub") as f:
-        pub = f.read()
+    # The .pub is "<base64> <user@host>", and the comment is what os.getlogin() and
+    # socket.gethostname() returned at keygen time. On a QNAP NAS that hostname once came
+    # back as garbage bytes, and this read died with UnicodeDecodeError before any
+    # connection - on a key the TV had already accepted. The blob before the space is ASCII
+    # and is all the TV reads, so decode with replacements and keep the key: regenerating
+    # the pair would throw away that acceptance and start the "Allow USB debugging?" dance
+    # again.
+    with open(KEY + ".pub", "rb") as f:
+        pub = f.read().decode("utf-8", "replace")
     return PythonRSASigner(pub, priv)
 
 
@@ -913,10 +930,15 @@ def _run():
                     raise
                 print(why, file=sys.stderr)
                 return 1
-            sys.stdout.write(f"$ {line}\n{out}")
-            if out and not out.endswith("\n"):
-                sys.stdout.write("\n")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(f"$ {line}\n{out}")
+                if out and not out.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            except OSError as e:
+                if not reader_gone(e):
+                    raise
+                return stopped_reading()
     else:
         line = " ".join(args)
         try:
@@ -927,7 +949,12 @@ def _run():
                 raise
             print(why, file=sys.stderr)
             return 1
-        sys.stdout.write(out)
+        try:
+            sys.stdout.write(out)
+        except OSError as e:
+            if not reader_gone(e):
+                raise
+            return stopped_reading()
     dev.close()
     return status
 

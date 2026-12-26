@@ -116,9 +116,40 @@ L'uscita 2 riguarda la riga di comando e non il ripristino: una parola che non �
 l'eventuale pacchetto del launcher originale - un flag copiato da un altro script, un secondo elenco, una
 parola in più - e nulla è stato inviato alla TV.
 
+## Un elenco applicato con `pm hide`
+
+Tre elenchi qui si applicano con `pm hide` invece che con `pm disable-user`, perché il firmware rifiuta
+quest'ultimo allo shell: [FFALCON r34a0](../../examples/ffalcon-r34a0-cn/debloat.txt),
+[PPTV p34a4p](../../examples/pptv-p34a4p/debloat.txt) e
+[Redmi MiTV-ANTL0](../../examples/redmi-mitv-antl0/debloat.txt). Anche l'[XGIMI H1](../devices/xgimi-h1.md)
+si nasconde per lo stesso motivo, senza elenco. Su questi set il ripristino qui sopra non riporta indietro
+il pacchetto: invia `pm enable`, che cambia lo stato attivo di un pacchetto e lascia nascosto quello
+nascosto, e il controllo rilegge `pm list packages -d --user 0`, che non lo nomina - quindi il ripristino
+può chiudersi pulito con la TV com'era. Le intestazioni di quegli elenchi lo dicono e danno il batch, con
+`pm unhide` al posto di `pm enable`:
+
+```bash
+grep -vE '^\s*(#|$)' examples/<la tua tv>/debloat.txt | sed -E 's/\s+#.*$//' \
+  | awk '{print "pm unhide " $1}' | TV_HOST=<ip della tv> tools/venv/bin/python -I tools/tv.py --batch
+```
+
+`pm unhide` richiede `MANAGE_USERS`, che lo shell ha fino ad Android 6 e non da 7.0: valgono quindi solo i
+set più vecchi, e il resto di quel limite è nella
+[Risoluzione dei problemi](../TROUBLESHOOTING.md#working-on-the-tv).
+
 ## Cosa il ripristino lascia stare
 
 Lascia installato il nuovo launcher (toglilo da Impostazioni → App della TV se vuoi eliminarlo) e non conosce i
 pacchetti che hai disattivato fuori dall'elenco. Per tornare indietro più avanti, rilancia lo script di installazione:
 capisce da solo quale launcher disattivare anche quando la Home è ricaduta sul selettore di Android. Se la TV non è
 raggiungibile, anche la pagina Impostazioni → App della TV può riattivare i pacchetti.
+
+Anche lo screensaver non è nel record. Se hai scelto lo screensaver Clock
+([la pagina del launcher](launcher.md)), o le note di una cartella ti hanno detto di impostarne un altro, il ripristino
+lascia quella scelta com'è: il record contiene i pacchetti, il componente della Home e le tre scale di animazione, e
+nessun'altra impostazione. Se dopo togli il nuovo launcher, lo screensaver nomina ancora
+`com.gathin.tvhome/.ClockDream`, un'app che la TV non ha più: imposta quello che vuoi nelle impostazioni dello
+screensaver della TV, oppure via ADB con `settings put secure screensaver_components <component>` e
+`screensaver_default_component`. Lo stesso vale per qualunque altra cosa che hai cambiato a mano seguendo le note di
+una cartella, un formato surround o le etichette personalizzate degli ingressi per esempio: resta come l'hai
+impostata.

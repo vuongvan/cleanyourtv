@@ -13,7 +13,7 @@ whole rule a list of package names needs - but app_keys is read again, entry by 
 and parseAppScancodes() reads `scan:<digits>:<target>` the same way, so an entry whose key is not a keycode or a
 KEYCODE_ name, whose keycode is 0, whose scancode is not a number, or that has no colon or no target is skipped
 without a word. The same is true one step later: launch() opens a target that is an action word (isAction()'s
-ten), "inputs", "input:<id>", "guide:<package>", "action:<intent action>", a "package/.Activity" or a package,
+eleven), "inputs", "input:<id>", "guide:<package>", "action:<intent action>", a "package/.Activity" or a package,
 and anything else - "youtube" without its dots, "guide:" with no package - finds no launch intent and does nothing. Nothing on the TV
 says which button went dead, so such a list reads as written and half works.
 
@@ -126,6 +126,9 @@ class AppKeysRefusalTest(unittest.TestCase):
         self.refused('["190:action:"]', "action: takes an intent action")
         self.refused('["190:action:DISPLAY_SETTINGS"]', "action: takes an intent action")
         self.refused('["190:com.netflix.ninja/"]', "names no activity after the slash")
+
+    def test_an_activity_with_a_second_slash_is_refused(self):
+        self.refused('["190:com.example/.Main/Other"]', "names an activity with another slash")
 
     def test_an_entry_that_is_not_a_string_is_refused(self):
         # stringList() keeps the Strings and drops the rest, so a number is an entry that never reaches the TV.
