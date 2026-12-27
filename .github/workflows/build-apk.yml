@@ -1,13 +1,20 @@
 name: Build APK
 
-# Applies patches/tvhome-features.patch to the checkout, then builds the release APK (assembleRelease) and keeps it as
-# a download on the run's page. Push a tag such as v3.6.1 to attach the APK to a GitHub release as well.
-# ci.yml is separate: it runs the unit tests, lint and the APK size gate on the plain source.
+# Applies every patch in patches/*.patch to the checkout, in file-name order (01-..., 02-...), builds the release APK
+# (assembleRelease), signs it with the keystore kept in the repository secrets and keeps it as a download on the run's page. Push a tag such as v3.6.1 to
+# attach the APK to a GitHub release as well.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   KEYSTORE_BASE64    the keystore file as one base64 line
+#   KEYSTORE_PASSWORD  the keystore password
+#   KEY_ALIAS          the key's alias in the keystore
+#   KEY_PASSWORD       the key's password (the same as the keystore's when it has none of its own)
+# ci.yml is separate: it runs the unit tests and lint on the plain source.
 on:
   workflow_dispatch:
     inputs:
       apply_patch:
-        description: "Apply patches/tvhome-features.patch before building (turn off to build the plain source)"
+        description: "Apply patches/*.patch before building (turn off to build the plain source)"
         type: boolean
         default: true
   push:
@@ -21,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PATCH_FILE: patches/tvhome-features.patch
+  PATCH_DIR: patches
 
 jobs:
   apk:
@@ -30,22 +37,42 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Apply the feature patch
+      - name: Apply the patches
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_patch }}
         run: |
-          test -f "$PATCH_FILE" || { echo "::error::$PATCH_FILE is missing"; exit 1; }
-          if git apply --check "$PATCH_FILE" 2>/dev/null; then
-            git apply --whitespace=nowarn "$PATCH_FILE"
-            echo "patch applied: $(git apply --numstat "$PATCH_FILE" | wc -l) files"
-            echo "patch applied ($PATCH_FILE)" >> "$GITHUB_STEP_SUMMARY"
-          elif git apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
-            echo "The patch is already in this source; building as it is."
-            echo "patch already in the source" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::$PATCH_FILE does not apply to this source (upstream changed the files it touches?)"
-            git apply --check "$PATCH_FILE"
+          shopt -s nullglob
+          patches=("$PATCH_DIR"/*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo "::error::No patch found in $PATCH_DIR/"
             exit 1
           fi
+          # A patch counts as already in the source when every file it creates exists (the patches build on each other,
+          # so a patch cannot be reversed on its own once a later one has changed the same files).
+          already_in_source() {
+            local created
+            created=$(awk '/^diff --git /{f=$4; sub(/^b\//,"",f)} /^new file mode/{print f}' "$1")
+            if [ -z "$created" ]; then
+              git apply --reverse --check "$1" 2>/dev/null
+              return
+            fi
+            while IFS= read -r file; do
+              [ -e "$file" ] || return 1
+            done <<< "$created"
+          }
+          for patch in "${patches[@]}"; do
+            if already_in_source "$patch"; then
+              echo "$patch is already in this source; skipped"
+              echo "$patch already in the source" >> "$GITHUB_STEP_SUMMARY"
+            elif git apply --check "$patch" 2>/dev/null; then
+              git apply --whitespace=nowarn "$patch"
+              echo "applied $patch ($(git apply --numstat "$patch" | wc -l) files)"
+              echo "applied $patch" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$patch does not apply (a patch it builds on is missing, or upstream changed the files it touches)"
+              git apply --check "$patch"
+              exit 1
+            fi
+          done
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
@@ -62,10 +89,39 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease
 
+      - name: Sign the APK with the keystore from the secrets
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for secret in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!secret}" ]; then
+              echo "::error::The repository secret $secret is missing or empty"
+              exit 1
+            fi
+          done
+          ks="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$ks"
+          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          built=launcher/app/build/outputs/apk/release/app-release.apk
+          signed=launcher/app/build/outputs/apk/release/app-release-signed.apk
+          test -f "$built" || { echo "::error::$built was not built"; exit 1; }
+          "$apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$signed" "$built"
+          "$apksigner" verify --verbose --print-certs "$signed" | tee "$RUNNER_TEMP/verify.txt"
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" "$RUNNER_TEMP/verify.txt" \
+            || { echo "::error::The signed APK did not verify"; exit 1; }
+          echo "cert=$(grep -m1 'certificate SHA-256 digest' "$RUNNER_TEMP/verify.txt" | sed 's/.*: //')" >> "$GITHUB_OUTPUT"
+
       - name: Name the APK
         id: apk
         run: |
-          src=launcher/app/build/outputs/apk/release/app-release.apk
+          src=launcher/app/build/outputs/apk/release/app-release-signed.apk
           test -f "$src" || { echo "::error::$src was not built"; exit 1; }
           version=$(grep -oP "versionName '\K[^']+" launcher/app/build.gradle)
           name="tvhome-${version}-${GITHUB_SHA::7}.apk"
@@ -77,6 +133,7 @@ jobs:
           echo "### $name" >> "$GITHUB_STEP_SUMMARY"
           echo "size: $((size / 1024)) KB" >> "$GITHUB_STEP_SUMMARY"
           echo "sha256: $(cut -d' ' -f1 "dist/$name.sha256")" >> "$GITHUB_STEP_SUMMARY"
+          echo "signing certificate sha256: ${{ steps.sign.outputs.cert }}" >> "$GITHUB_STEP_SUMMARY"
           echo "release APK: $((size / 1024)) KB"
 
       - name: Keep the APK as a download
