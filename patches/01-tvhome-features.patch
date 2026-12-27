@@ -1,0 +1,2321 @@
+diff --git a/launcher/app/build.gradle b/launcher/app/build.gradle
+index 49eed45..0c63240 100644
+--- a/launcher/app/build.gradle
++++ b/launcher/app/build.gradle
+@@ -56,4 +56,5 @@ dependencies {
+     implementation 'androidx.dynamicanimation:dynamicanimation:1.0.0'
+     // Test only (never in the APK): plain JVM tests for the module card validators, src/test.
+     testImplementation 'junit:junit:4.13.2'
++    testImplementation 'org.json:json:20231013'
+ }
+diff --git a/launcher/app/src/main/AndroidManifest.xml b/launcher/app/src/main/AndroidManifest.xml
+index 0e7f1e2..d558755 100644
+--- a/launcher/app/src/main/AndroidManifest.xml
++++ b/launcher/app/src/main/AndroidManifest.xml
+@@ -7,6 +7,7 @@
+     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+ 
++    <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <!-- Needed since Android 10 to read the Wi-Fi network name for the network pill. Never requested at
+@@ -113,13 +114,39 @@
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+             </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
+         </activity>
+ 
++        <activity
++            android:name=".HomeEntryActivity"
++            android:exported="true"
++            android:directBootAware="true"
++            android:stateNotNeeded="true"
++            android:noHistory="true"
++            android:excludeFromRecents="true"
++            android:taskAffinity=""
++            android:screenOrientation="landscape"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar">
++            <intent-filter android:priority="1000">
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.HOME" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
+         <activity
+             android:name=".LauncherSettingsActivity"
+             android:exported="false"
+             android:excludeFromRecents="true"
+             android:screenOrientation="landscape" />
++        <activity
++            android:name=".ThemeReceiveActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:screenOrientation="landscape" />
++
+         <!-- The system input switcher (com.android.tv.action.VIEW_INPUTS), which is what the remote's Input
+              button becomes through the TV's Live TV app or InputKeyService. Disabled here and switched on by
+              MainActivity only while handle_view_inputs is true (config.xml or a theme), for sets whose stock
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/AppAdapter.java b/launcher/app/src/main/java/com/gathin/tvhome/AppAdapter.java
+index 5191f4f..b7cd343 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/AppAdapter.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/AppAdapter.java
+@@ -209,6 +209,7 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+     private final boolean animations;
+     private final boolean advancedEffects;
+     private final boolean showLibrary;
++    private final boolean dockOnly;
+     /** Packages with a leanback entry at the last reload(): their tiles launch with the leanback category. */
+     private Set<String> leanbackPackages = new HashSet<>();
+     private final boolean showHomeSettings;
+@@ -242,7 +243,8 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+         this.showLibrary = LibraryApps.showPill(cfg.appLibrary, cfg.libraryButton, cfg.showLibraryPill);
+         this.reducedMotion = cfg.reducedMotion;
+         this.focusOvershoot = cfg.focusOvershoot;
+-        this.rowsBelowDock = cfg.rowsBelowDock;
++        this.dockOnly = cfg.dockRow && HomeChoices.dockOnly(ctx);
++        this.rowsBelowDock = dockOnly ? 0 : cfg.rowsBelowDock;
+         this.dockTitle = cfg.dockTitle;
+         this.dockRow = cfg.dockRow;
+         this.singleRow = cfg.singleRow;
+@@ -638,14 +640,23 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+         }
+     }
+ 
++    private boolean dockOnlyActive() {
++        return dockOnly && !reordering;
++    }
++
++    boolean isDockOnly() {
++        return dockOnly;
++    }
++
+     @Override
+     public int getItemCount() {
++        if (dockOnlyActive()) return Math.min(items.size(), dockSize);
+         return items.size() + (showLibrary ? 1 : 0);
+     }
+ 
+-    int appCount() { return items.size(); }
++    int appCount() { return dockOnlyActive() ? Math.min(items.size(), dockSize) : items.size(); }
+ 
+-    boolean isLibraryAt(int position) { return showLibrary && position == items.size(); }
++    boolean isLibraryAt(int position) { return showLibrary && !dockOnlyActive() && position == items.size(); }
+ 
+     @Override public int getItemViewType(int position) { return isLibraryAt(position) ? 1 : 0; }
+ 
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java
+new file mode 100644
+index 0000000..ee44620
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java
+@@ -0,0 +1,39 @@
++package com.gathin.tvhome;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++final class HomeChoices {
++    static final String DOCK_ONLY_KEY = "dock_only";
++    static final String DOCK_DOWN_KEY = "dock_down_dp";
++
++    static final int DOCK_DOWN_MAX_DP = 240;
++    static final int DOCK_DOWN_STEP_DP = 4;
++
++    private HomeChoices() {
++    }
++
++    private static SharedPreferences prefs(Context ctx) {
++        return ctx.getSharedPreferences(Config.SETTINGS_NAME, Context.MODE_PRIVATE);
++    }
++
++    static boolean dockOnly(Context ctx) {
++        return prefs(ctx).getBoolean(DOCK_ONLY_KEY, false);
++    }
++
++    static int dockDownDp(Context ctx) {
++        return clampDown(prefs(ctx).getInt(DOCK_DOWN_KEY, 0));
++    }
++
++    static int clampDown(int dp) {
++        return Math.max(0, Math.min(DOCK_DOWN_MAX_DP, dp));
++    }
++
++    static SharedPreferences.Editor reset(SharedPreferences.Editor editor) {
++        return editor.remove(DOCK_ONLY_KEY).remove(DOCK_DOWN_KEY);
++    }
++
++    static boolean anySet(SharedPreferences p) {
++        return p.contains(DOCK_ONLY_KEY) || p.contains(DOCK_DOWN_KEY);
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeEntryActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeEntryActivity.java
+new file mode 100644
+index 0000000..63612ff
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeEntryActivity.java
+@@ -0,0 +1,61 @@
++package com.gathin.tvhome;
++
++import android.app.Activity;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Bundle;
++import android.os.UserManager;
++
++public class HomeEntryActivity extends Activity {
++    private BroadcastReceiver unlocked;
++    private boolean forwarded;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        if (isUserUnlocked()) {
++            forward();
++            return;
++        }
++        unlocked = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                forward();
++            }
++        };
++        registerReceiver(unlocked, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
++        if (isUserUnlocked()) forward();
++    }
++
++    private boolean isUserUnlocked() {
++        UserManager users = getSystemService(UserManager.class);
++        return users == null || users.isUserUnlocked();
++    }
++
++    private void forward() {
++        if (forwarded) return;
++        forwarded = true;
++        Intent home = new Intent(Intent.ACTION_MAIN)
++                .addCategory(Intent.CATEGORY_HOME)
++                .setClass(this, MainActivity.class)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
++                        | Intent.FLAG_ACTIVITY_NO_ANIMATION);
++        startActivity(home);
++        finish();
++        overridePendingTransition(0, 0);
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (unlocked != null) {
++            try {
++                unregisterReceiver(unlocked);
++            } catch (RuntimeException ignored) {
++            }
++            unlocked = null;
++        }
++        super.onDestroy();
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
+index 60ea401..87a2559 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
+@@ -7,9 +7,11 @@ import android.content.Intent;
+ import android.content.SharedPreferences;
+ import android.content.pm.PackageManager;
+ import android.content.pm.ResolveInfo;
++import android.net.Uri;
+ import android.os.Bundle;
+ import android.provider.Settings;
+ import android.view.View;
++import android.widget.SeekBar;
+ import android.widget.TextView;
+ import android.widget.LinearLayout;
+ import android.widget.Toast;
+@@ -39,12 +41,19 @@ public final class LauncherSettingsActivity extends Activity {
+     private TextView advancedChoice;
+     private TextView followThemeChoice;
+     private TextView openOnStartChoice;
++    private TextView dockOnlyChoice;
++    private TextView dockDownLabel;
++    private SeekBar dockDownSlider;
++    private static final int PICK_IMAGE_REQUEST = 41;
++    private static final int PICK_THEME_REQUEST = 42;
+     private int columns;
+     private int rowsBelowDock;
+     private int dockOpacity;
+     private String clockFormat;
+     private boolean animations;
+     private boolean advancedEffects;
++    private boolean dockOnly;
++    private int dockDown;
+ 
+     @Override
+     protected void onCreate(Bundle state) {
+@@ -113,6 +122,28 @@ public final class LauncherSettingsActivity extends Activity {
+                 refresh();
+             });
+         }
++        dockOnly = HomeChoices.dockOnly(this);
++        dockDown = HomeChoices.dockDownDp(this);
++        dockOnlyChoice = findViewById(R.id.dockOnlyChoice);
++        dockOnlyChoice.setOnClickListener(v -> {
++            dockOnly = !dockOnly;
++            choices.edit().putBoolean(HomeChoices.DOCK_ONLY_KEY, dockOnly).apply();
++            changed();
++            refresh();
++        });
++        dockDownLabel = findViewById(R.id.dockDownLabel);
++        dockDownSlider = findViewById(R.id.dockDownSlider);
++        dockDownSlider.setMax(HomeChoices.DOCK_DOWN_MAX_DP / HomeChoices.DOCK_DOWN_STEP_DP);
++        dockDownSlider.setKeyProgressIncrement(1);
++        dockDownSlider.setOnSeekBarChangeListener(new SimpleSeekListener() {
++            @Override
++            void onUserChange(int progress) {
++                dockDown = progress * HomeChoices.DOCK_DOWN_STEP_DP;
++                choices.edit().putInt(HomeChoices.DOCK_DOWN_KEY, dockDown).apply();
++                changed();
++                refresh();
++            }
++        });
+         // Mirror text alignment without globally opting the launcher into RTL. Numeric rows
+         // still need explicit ordering in Android's no-supportsRtl compatibility mode.
+         if (getResources().getBoolean(R.bool.rtl_menu_bar))
+@@ -123,6 +154,9 @@ public final class LauncherSettingsActivity extends Activity {
+             reverseRow(dockChoices);
+             reverseRow(clockChoices);
+         }
++        findViewById(R.id.importThemeChoice).setOnClickListener(v -> pickThemeFile());
++        findViewById(R.id.receiveThemeChoice).setOnClickListener(v ->
++                startActivity(new Intent(this, ThemeReceiveActivity.class)));
+         wallpaperChoice = findViewById(R.id.wallpaperChoice);
+         wallpaperChoice.setOnClickListener(v -> showWallpaperPicker());
+         animationsChoice = findViewById(R.id.animationsChoice);
+@@ -155,9 +189,12 @@ public final class LauncherSettingsActivity extends Activity {
+         followThemeChoice = findViewById(R.id.followThemeChoice);
+         followThemeChoice.setOnClickListener(v -> {
+             if (!hasOnTvChoices()) return;
+-            choices.edit().remove("columns").remove(Config.ROWS_BELOW_DOCK_KEY).remove("animations")
++            HomeChoices.reset(choices.edit()
++                    .remove("columns").remove(Config.ROWS_BELOW_DOCK_KEY).remove("animations")
+                     .remove("advanced_effects").remove(Config.WALLPAPER_CHOICE_KEY)
+-                    .remove(Config.DOCK_OPACITY_KEY).remove(Config.CLOCK_FORMAT_KEY).remove(OpenOnStart.KEY).commit();
++                    .remove(Config.DOCK_OPACITY_KEY).remove(Config.CLOCK_FORMAT_KEY).remove(OpenOnStart.KEY)).commit();
++            dockOnly = HomeChoices.dockOnly(this);
++            dockDown = HomeChoices.dockDownDp(this);
+             Config current = Config.load(this);
+             columns = current.columns;
+             rowsBelowDock = current.rowsBelowDock;
+@@ -190,9 +227,10 @@ public final class LauncherSettingsActivity extends Activity {
+         // A theme with a single wallpaper.jpg offers that picture too (Config maps the choice back to it).
+         File single = dir == null ? null : new File(dir, Config.WALLPAPER_NAME);
+         if (single != null && single.isFile()) images.add(0, single);
+-        String[] labels = new String[images.size() + 1];
+-        for (int i = 0; i < images.size(); i++) labels[i] = images.get(i).getName();
++        String[] labels = new String[images.size() + 2];
++        for (int i = 0; i < images.size(); i++) labels[i] = wallpaperLabel(images.get(i).getName());
+         labels[images.size()] = getString(R.string.wallpaper_none);
++        labels[images.size() + 1] = getString(R.string.wallpaper_pick_image);
+         String current = choices.getString(Config.WALLPAPER_CHOICE_KEY, null);
+         int checked = "none".equals(current) ? images.size()
+                 : indexOf(images, current);
+@@ -200,6 +238,10 @@ public final class LauncherSettingsActivity extends Activity {
+                 .setTitle(R.string.wallpaper_label)
+                 .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                     dialog.dismiss();
++                    if (which == images.size() + 1) {
++                        pickImage();
++                        return;
++                    }
+                     if (which == images.size()) {
+                         choices.edit().putString(Config.WALLPAPER_CHOICE_KEY, "none").apply();
+                     } else {
+@@ -267,6 +309,119 @@ public final class LauncherSettingsActivity extends Activity {
+         }
+     }
+ 
++    private abstract static class SimpleSeekListener implements SeekBar.OnSeekBarChangeListener {
++        abstract void onUserChange(int progress);
++
++        @Override
++        public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
++            if (fromUser) onUserChange(progress);
++        }
++
++        @Override
++        public void onStartTrackingTouch(SeekBar bar) {
++        }
++
++        @Override
++        public void onStopTrackingTouch(SeekBar bar) {
++        }
++    }
++
++    private String wallpaperLabel(String fileName) {
++        return WallpaperImport.isImported(fileName) ? getString(R.string.wallpaper_custom) : fileName;
++    }
++
++    private void pickImage() {
++        Intent[] pickers = {
++                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
++                new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*")};
++        for (Intent picker : pickers) {
++            try {
++                startActivityForResult(picker, PICK_IMAGE_REQUEST);
++                return;
++            } catch (ActivityNotFoundException | SecurityException ignored) {
++            }
++        }
++        Toast.makeText(this, R.string.wallpaper_pick_unavailable, Toast.LENGTH_LONG).show();
++    }
++
++    @Override
++    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
++        if (requestCode == PICK_IMAGE_REQUEST) importWallpaper(data.getData());
++        else if (requestCode == PICK_THEME_REQUEST) importTheme(data.getData());
++    }
++
++    private void pickThemeFile() {
++        String[] types = {"application/zip", "application/x-zip-compressed", "application/json", "text/plain",
++                "application/octet-stream", "image/*"};
++        Intent[] pickers = {
++                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
++                        .putExtra(Intent.EXTRA_MIME_TYPES, types),
++                new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")};
++        for (Intent picker : pickers) {
++            try {
++                startActivityForResult(picker, PICK_THEME_REQUEST);
++                return;
++            } catch (ActivityNotFoundException | SecurityException ignored) {
++            }
++        }
++        Toast.makeText(this, R.string.theme_import_unavailable, Toast.LENGTH_LONG).show();
++    }
++
++    private void importTheme(Uri uri) {
++        final android.content.ContentResolver resolver = getContentResolver();
++        final File cache = getCacheDir();
++        final android.content.Context app = getApplicationContext();
++        new Thread(() -> {
++            String name = ThemeIntake.displayName(resolver, uri);
++            String text;
++            File temp = null;
++            try {
++                ThemeImport.Kind kind = ThemeImport.kind(name);
++                if (kind == ThemeImport.Kind.UNKNOWN) throw new ThemeImport.ImportException(ThemeImport.Problem.UNSUPPORTED);
++                temp = ThemeIntake.copyToTemp(resolver, uri, cache, ThemeImport.maxBytes(kind));
++                text = ThemeIntake.summary(app.getResources(), ThemeIntake.ingest(app, temp, name));
++            } catch (ThemeImport.ImportException e) {
++                text = getString(R.string.theme_import_failed, ThemeIntake.message(app.getResources(), e.problem));
++            } finally {
++                if (temp != null) temp.delete();
++            }
++            final String shown = text;
++            runOnUiThread(() -> {
++                changed();
++                if (isFinishing() || isDestroyed()) return;
++                Toast.makeText(this, shown, Toast.LENGTH_LONG).show();
++                recreate();
++            });
++        }, "theme-import").start();
++    }
++
++    private void importWallpaper(Uri uri) {
++        File dir = Config.dir(this);
++        if (dir == null) {
++            Toast.makeText(this, R.string.wallpaper_pick_failed, Toast.LENGTH_LONG).show();
++            return;
++        }
++        final File folder = new File(dir, "wallpapers");
++        final android.content.ContentResolver resolver = getContentResolver();
++        final int screenW = Math.max(getResources().getDisplayMetrics().widthPixels,
++                getResources().getDisplayMetrics().heightPixels);
++        final int screenH = Math.min(getResources().getDisplayMetrics().widthPixels,
++                getResources().getDisplayMetrics().heightPixels);
++        new Thread(() -> {
++            String name = WallpaperImport.save(resolver, uri, folder, screenW, screenH);
++            if (name != null) choices.edit().putString(Config.WALLPAPER_CHOICE_KEY, name).apply();
++            runOnUiThread(() -> {
++                if (name != null) changed();
++                if (isFinishing() || isDestroyed()) return;
++                Toast.makeText(this, name != null ? R.string.wallpaper_applied : R.string.wallpaper_pick_failed,
++                        Toast.LENGTH_SHORT).show();
++                refresh();
++            });
++        }, "wallpaper-import").start();
++    }
++
+     private static int indexOf(List<File> images, String name) {
+         if (name == null) return -1;
+         for (int i = 0; i < images.size(); i++) {
+@@ -314,9 +469,15 @@ public final class LauncherSettingsActivity extends Activity {
+         String wallpaperCurrent = choices.getString(Config.WALLPAPER_CHOICE_KEY, null);
+         wallpaperChoice.setText(getString(R.string.wallpaper_state,
+                 "none".equals(wallpaperCurrent) ? getString(R.string.wallpaper_none)
+-                        : wallpaperCurrent != null ? wallpaperCurrent
++                        : wallpaperCurrent != null ? wallpaperLabel(wallpaperCurrent)
+                         : getString(R.string.wallpaper_theme_default)));
+         openOnStartChoice.setText(getString(R.string.open_on_start_state, openOnStartLabel()));
++        dockOnlyChoice.setText(getString(R.string.dock_only_state, getString(dockOnly ? R.string.on : R.string.off)));
++        dockDownLabel.setText(dockDown == 0 ? getString(R.string.dock_position_off)
++                : getString(R.string.dock_position_state, dockDown));
++        if (dockDownSlider.getProgress() != dockDown / HomeChoices.DOCK_DOWN_STEP_DP) {
++            dockDownSlider.setProgress(dockDown / HomeChoices.DOCK_DOWN_STEP_DP);
++        }
+         followThemeChoice.setSelected(!hasOnTvChoices());
+     }
+ 
+@@ -324,7 +485,7 @@ public final class LauncherSettingsActivity extends Activity {
+         return choices.contains("columns") || choices.contains(Config.ROWS_BELOW_DOCK_KEY)
+                 || choices.contains("animations") || choices.contains("advanced_effects")
+                 || choices.contains(Config.WALLPAPER_CHOICE_KEY) || choices.contains(Config.DOCK_OPACITY_KEY)
+-                || choices.contains(Config.CLOCK_FORMAT_KEY) || choices.contains(OpenOnStart.KEY);
++                || choices.contains(Config.CLOCK_FORMAT_KEY) || choices.contains(OpenOnStart.KEY) || HomeChoices.anySet(choices);
+     }
+ 
+     private void open(Intent intent) {
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+index 1b9820a..2ddf8a3 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/MainActivity.java
+@@ -718,7 +718,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+ 
+         // tvOS layout: push the dock row towards the bottom of the screen, leaving room for
+         // rows_below_dock grid rows under it; the rest of the grid stays below until you press Down.
+-        int rowsBelowDock = cfg.rowsBelowDock;
++        final boolean dockOnlyChoice = cfg.dockRow && HomeChoices.dockOnly(this);
++        final int rowsBelowDock = dockOnlyChoice ? 0 : cfg.rowsBelowDock;
++        final int dockDownPx = cfg.dockRow ? (int) (HomeChoices.dockDownDp(this) * density) : 0;
+         grid.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+             int h = b - t;
+             // Item height follows the tile size, which follows the columns and the rows that must fit (AppAdapter.tileWidthPx).
+@@ -734,6 +736,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+             // Where the rows cannot fit even at the smallest tile (3 rows with the title on), the title keeps its
+             // room above the dock and the last rows run off the bottom instead of the title drawing over the clock.
+             if (MainActivity.this.dockRow && cfg.dockTitle && rowsBelowDock > 0) want = Math.max(want, (int) (AppAdapter.TITLE_ROOM_DP * density));
++            if (dockDownPx > 0) want = Math.min(want + dockDownPx, Math.max(want, h - dockRow + (int) (12 * density)));
+             // No dock to push down: the grid starts at the top, with room for the first row's zoom and glass.
+             if (!MainActivity.this.dockRow) want = (int) (AppAdapter.TOP_ROOM_DP * density);
+             // A single row never shows the names under its tiles (the title above the row names the app), so the
+@@ -877,7 +880,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+             onLibraryRequested();
+             libraryFromTopBar = true;   // closing it goes back to this button, not to the pill after the last row
+         });
+-        btnLibraryTop.setVisibility(cfg.libraryButton && cfg.appLibrary ? View.VISIBLE : View.GONE);
++        btnLibraryTop.setVisibility((cfg.libraryButton || dockOnlyChoice) && cfg.appLibrary ? View.VISIBLE : View.GONE);
+         addTopBarApps(cfg.topBarApps, cfg.launchActions);
+         iconOnlyButtons = cfg.iconOnlyButtons;
+         topMenu = cfg.topMenu;
+@@ -1589,7 +1592,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+         dockedAtStart = adapter.dockFilled();
+         for (int i = 0; i < Math.min(dockedAtStart, adapter.movableCount()); i++) dockInSession.add(adapter.keyAt(i));
+         adapter.setReordering(true);
+-        if (adapter.hasEmptySlots()) reloadTiles();   // every position must hold a tile that can move
++        if (adapter.hasEmptySlots() || adapter.isDockOnly()) reloadTiles();   // every position must hold a tile that can move
+         reordering = true;
+         orderAtStart = adapter.movableKeys();
+         glass.setAccent(REORDER_ACCENT);
+@@ -1759,7 +1762,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
+                 Toast.makeText(this, R.string.reorder_not_saved, Toast.LENGTH_SHORT).show();
+             }
+         }
+-        if (fillDockLeavesSlots) reloadTiles();   // the empty dock slots left out while reordering come back
++        if (fillDockLeavesSlots || adapter.isDockOnly()) reloadTiles();   // the empty dock slots left out while reordering come back
+     }
+ 
+     /**
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/ThemeImport.java b/launcher/app/src/main/java/com/gathin/tvhome/ThemeImport.java
+new file mode 100644
+index 0000000..64e9245
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/ThemeImport.java
+@@ -0,0 +1,261 @@
++package com.gathin.tvhome;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Locale;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipInputStream;
++
++final class ThemeImport {
++    enum Problem { NOT_JSON, TOO_BIG, EMPTY, UNREADABLE, UNSUPPORTED, STORAGE }
++
++    static final class ImportException extends IOException {
++        final Problem problem;
++
++        ImportException(Problem problem) {
++            super(problem.name());
++            this.problem = problem;
++        }
++    }
++
++    static final class Outcome {
++        final int files;
++        final boolean config;
++
++        Outcome(int files, boolean config) {
++            this.files = files;
++            this.config = config;
++        }
++    }
++
++    enum Kind { CONFIG, ZIP, IMAGE, UNKNOWN }
++
++    static final long MAX_CONFIG_BYTES = 64 * 1024;
++    static final long MAX_TEXT_BYTES = 256 * 1024;
++    static final long MAX_IMAGE_BYTES = 10L * 1024 * 1024;
++    static final long MAX_ZIP_BYTES = 60L * 1024 * 1024;
++    static final long MAX_ZIP_TOTAL_BYTES = 100L * 1024 * 1024;
++    static final long MAX_PHOTO_BYTES = 30L * 1024 * 1024;
++    static final int MAX_ZIP_ENTRIES = 400;
++    static final String STAGING = ".import";
++
++    private ThemeImport() {
++    }
++
++    static Kind kind(String name) {
++        if (name == null) return Kind.UNKNOWN;
++        String n = name.toLowerCase(Locale.ROOT);
++        if (n.endsWith(".json")) return Kind.CONFIG;
++        if (n.endsWith(".zip")) return Kind.ZIP;
++        if (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp")) return Kind.IMAGE;
++        return Kind.UNKNOWN;
++    }
++
++    static String imageBaseName(String name, long fallbackStamp) {
++        String base = name == null ? "" : name.replace('\\', '/');
++        base = base.substring(base.lastIndexOf('/') + 1);
++        int dot = base.lastIndexOf('.');
++        if (dot > 0) base = base.substring(0, dot);
++        base = base.replaceAll("[^A-Za-z0-9_-]+", "_").replaceAll("^_+|_+$", "");
++        if (base.length() > 48) base = base.substring(0, 48);
++        return base.isEmpty() ? "photo_" + fallbackStamp : base;
++    }
++
++    static long maxBytes(Kind kind) {
++        switch (kind) {
++            case CONFIG:
++                return MAX_CONFIG_BYTES;
++            case ZIP:
++                return MAX_ZIP_BYTES;
++            case IMAGE:
++                return MAX_PHOTO_BYTES;
++            default:
++                return 0;
++        }
++    }
++
++    static Outcome importFile(File source, String name, File dir) throws IOException {
++        switch (kind(name)) {
++            case CONFIG:
++                return importConfig(source, dir);
++            case ZIP:
++                return importZip(source, dir);
++            default:
++                throw new ImportException(Problem.UNSUPPORTED);
++        }
++    }
++
++    static Outcome importConfig(File source, File dir) throws IOException {
++        if (source.length() > MAX_CONFIG_BYTES) throw new ImportException(Problem.TOO_BIG);
++        byte[] bytes = readAll(source, MAX_CONFIG_BYTES);
++        validateConfig(bytes);
++        File staged = new File(dir, Config.FILE_NAME + ".part");
++        try (OutputStream out = new FileOutputStream(staged)) {
++            out.write(bytes);
++        } catch (IOException e) {
++            staged.delete();
++            throw new ImportException(Problem.STORAGE);
++        }
++        if (!staged.renameTo(new File(dir, Config.FILE_NAME))) {
++            staged.delete();
++            throw new ImportException(Problem.STORAGE);
++        }
++        return new Outcome(1, true);
++    }
++
++    static Outcome importZip(File zip, File dir) throws IOException {
++        if (zip.length() > MAX_ZIP_BYTES) throw new ImportException(Problem.TOO_BIG);
++        File staging = new File(dir, STAGING);
++        deleteTree(staging);
++        if (!staging.mkdirs()) throw new ImportException(Problem.STORAGE);
++        List<String> staged = new ArrayList<>();
++        try {
++            unpack(zip, staging, staged);
++            if (staged.isEmpty()) throw new ImportException(Problem.EMPTY);
++            if (staged.contains(Config.FILE_NAME)) {
++                validateConfig(readAll(new File(staging, Config.FILE_NAME), MAX_CONFIG_BYTES));
++            }
++            return place(staging, dir, staged);
++        } finally {
++            deleteTree(staging);
++        }
++    }
++
++    private static void unpack(File zip, File staging, List<String> staged) throws IOException {
++        long total = 0;
++        int entries = 0;
++        try (ZipInputStream in = new ZipInputStream(new FileInputStream(zip))) {
++            ZipEntry entry;
++            while ((entry = in.getNextEntry()) != null) {
++                if (++entries > MAX_ZIP_ENTRIES) throw new ImportException(Problem.TOO_BIG);
++                if (entry.isDirectory()) continue;
++                String path = themePath(entry.getName());
++                if (path == null) continue;
++                long limit = limitOf(path);
++                File target = new File(staging, path);
++                File parent = target.getParentFile();
++                if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new ImportException(Problem.STORAGE);
++                long written = 0;
++                try (OutputStream out = new FileOutputStream(target)) {
++                    byte[] buffer = new byte[16 * 1024];
++                    int n;
++                    while ((n = in.read(buffer)) > 0) {
++                        written += n;
++                        total += n;
++                        if (written > limit || total > MAX_ZIP_TOTAL_BYTES) throw new ImportException(Problem.TOO_BIG);
++                        out.write(buffer, 0, n);
++                    }
++                } catch (ImportException e) {
++                    throw e;
++                } catch (IOException e) {
++                    throw new ImportException(Problem.STORAGE);
++                }
++                if (written == 0) {
++                    target.delete();
++                    continue;
++                }
++                staged.add(path);
++            }
++            if (entries == 0) throw new ImportException(Problem.UNREADABLE);
++        } catch (ImportException e) {
++            throw e;
++        } catch (IOException | RuntimeException e) {
++            throw new ImportException(Problem.UNREADABLE);
++        }
++    }
++
++    static String themePath(String entryName) {
++        if (entryName == null) return null;
++        String name = entryName.replace('\\', '/');
++        while (name.startsWith("./")) name = name.substring(2);
++        List<String> segments = new ArrayList<>(Arrays.asList(name.split("/", -1)));
++        String path = ThemeFiles.path(segments);
++        if (path == null && segments.size() > 1) path = ThemeFiles.path(segments.subList(1, segments.size()));
++        return "theme_revision".equals(path) ? null : path;
++    }
++
++    private static long limitOf(String path) {
++        if (Config.FILE_NAME.equals(path)) return MAX_CONFIG_BYTES;
++        if (path.endsWith(WallpaperCaptions.FILE_NAME)) return MAX_TEXT_BYTES;
++        return MAX_IMAGE_BYTES;
++    }
++
++    private static Outcome place(File staging, File dir, List<String> staged) throws IOException {
++        boolean hasCollection = false;
++        for (String path : staged) {
++            if (path.startsWith(ThemeFiles.WALLPAPERS + "/") && !path.endsWith(WallpaperCaptions.FILE_NAME)) hasCollection = true;
++        }
++        File wallpapers = new File(dir, ThemeFiles.WALLPAPERS);
++        if (hasCollection) {
++            File[] old = wallpapers.listFiles();
++            if (old != null) {
++                for (File f : old) {
++                    if (ThemeFiles.collectionImage(f.getName()) && !WallpaperImport.isImported(f.getName())) f.delete();
++                }
++            }
++        }
++        if (!staged.isEmpty() && !wallpapers.isDirectory()) wallpapers.mkdirs();
++        boolean config = false;
++        int files = 0;
++        List<String> order = new ArrayList<>(staged);
++        if (order.remove(Config.FILE_NAME)) order.add(Config.FILE_NAME);
++        for (String path : order) {
++            File from = new File(staging, path);
++            File to = new File(dir, path);
++            File parent = to.getParentFile();
++            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new ImportException(Problem.STORAGE);
++            if (!from.renameTo(to)) throw new ImportException(Problem.STORAGE);
++            files++;
++            if (Config.FILE_NAME.equals(path)) config = true;
++        }
++        return new Outcome(files, config);
++    }
++
++    static void validateConfig(byte[] bytes) throws ImportException {
++        String text = new String(bytes, StandardCharsets.UTF_8);
++        if (text.startsWith("\uFEFF")) text = text.substring(1);
++        try {
++            new JSONObject(text);
++        } catch (JSONException | RuntimeException e) {
++            throw new ImportException(Problem.NOT_JSON);
++        }
++    }
++
++    private static byte[] readAll(File file, long max) throws IOException {
++        try (InputStream in = new FileInputStream(file)) {
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] buffer = new byte[8192];
++            long total = 0;
++            int n;
++            while ((n = in.read(buffer)) > 0) {
++                total += n;
++                if (total > max) throw new ImportException(Problem.TOO_BIG);
++                out.write(buffer, 0, n);
++            }
++            return out.toByteArray();
++        } catch (ImportException e) {
++            throw e;
++        } catch (IOException e) {
++            throw new ImportException(Problem.UNREADABLE);
++        }
++    }
++
++    static void deleteTree(File file) {
++        if (file == null || !file.exists()) return;
++        File[] children = file.listFiles();
++        if (children != null) for (File c : children) deleteTree(c);
++        file.delete();
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/ThemeIntake.java b/launcher/app/src/main/java/com/gathin/tvhome/ThemeIntake.java
+new file mode 100644
+index 0000000..f7f12e6
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/ThemeIntake.java
+@@ -0,0 +1,131 @@
++package com.gathin.tvhome;
++
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.content.res.Resources;
++import android.database.Cursor;
++import android.net.Uri;
++import android.provider.OpenableColumns;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++final class ThemeIntake {
++    static final class Result {
++        final ThemeImport.Kind kind;
++        final int files;
++
++        Result(ThemeImport.Kind kind, int files) {
++            this.kind = kind;
++            this.files = files;
++        }
++    }
++
++    private ThemeIntake() {
++    }
++
++    static Result ingest(Context ctx, File source, String name) throws ThemeImport.ImportException {
++        File dir = Config.dir(ctx);
++        if (dir == null || !(dir.isDirectory() || dir.mkdirs())) throw new ThemeImport.ImportException(ThemeImport.Problem.STORAGE);
++        if (source.length() == 0) throw new ThemeImport.ImportException(ThemeImport.Problem.EMPTY);
++        ThemeImport.Kind kind = ThemeImport.kind(name);
++        try {
++            Result result;
++            if (kind == ThemeImport.Kind.IMAGE) {
++                if (source.length() > ThemeImport.MAX_PHOTO_BYTES) throw new ThemeImport.ImportException(ThemeImport.Problem.TOO_BIG);
++                android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
++                String saved = WallpaperImport.save(() -> new FileInputStream(source),
++                        new File(dir, ThemeFiles.WALLPAPERS),
++                        ThemeImport.imageBaseName(name, System.currentTimeMillis()),
++                        Math.max(m.widthPixels, m.heightPixels), Math.min(m.widthPixels, m.heightPixels));
++                if (saved == null) throw new ThemeImport.ImportException(ThemeImport.Problem.UNREADABLE);
++                result = new Result(kind, 1);
++            } else {
++                result = new Result(kind, ThemeImport.importFile(source, name, dir).files);
++            }
++            notifyChanged(ctx);
++            return result;
++        } catch (ThemeImport.ImportException e) {
++            throw e;
++        } catch (IOException e) {
++            throw new ThemeImport.ImportException(ThemeImport.Problem.UNREADABLE);
++        }
++    }
++
++    static void notifyChanged(Context ctx) {
++        SharedPreferences choices = ctx.getSharedPreferences(Config.SETTINGS_NAME, Context.MODE_PRIVATE);
++        choices.edit().putLong(Config.SETTINGS_REVISION_KEY, choices.getLong(Config.SETTINGS_REVISION_KEY, 0) + 1).apply();
++    }
++
++    static String displayName(ContentResolver resolver, Uri uri) {
++        try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
++            if (c != null && c.moveToFirst()) {
++                String name = c.getString(0);
++                if (name != null && !name.isEmpty()) return name;
++            }
++        } catch (RuntimeException ignored) {
++        }
++        String last = uri.getLastPathSegment();
++        return last == null ? "" : last;
++    }
++
++    static File copyToTemp(ContentResolver resolver, Uri uri, File cacheDir, long max) throws ThemeImport.ImportException {
++        File temp = new File(cacheDir, "theme-in-" + System.nanoTime() + ".tmp");
++        try (InputStream in = resolver.openInputStream(uri)) {
++            if (in == null) throw new ThemeImport.ImportException(ThemeImport.Problem.UNREADABLE);
++            copy(in, temp, max);
++            return temp;
++        } catch (ThemeImport.ImportException e) {
++            temp.delete();
++            throw e;
++        } catch (IOException | RuntimeException e) {
++            temp.delete();
++            throw new ThemeImport.ImportException(ThemeImport.Problem.UNREADABLE);
++        }
++    }
++
++    static void copy(InputStream in, File target, long max) throws IOException {
++        long total = 0;
++        try (OutputStream out = new FileOutputStream(target)) {
++            byte[] buffer = new byte[16 * 1024];
++            int n;
++            while ((n = in.read(buffer)) > 0) {
++                total += n;
++                if (total > max) {
++                    out.close();
++                    target.delete();
++                    throw new ThemeImport.ImportException(ThemeImport.Problem.TOO_BIG);
++                }
++                out.write(buffer, 0, n);
++            }
++        }
++    }
++
++    static String message(Resources res, ThemeImport.Problem problem) {
++        switch (problem) {
++            case NOT_JSON:
++                return res.getString(R.string.theme_err_not_json);
++            case TOO_BIG:
++                return res.getString(R.string.theme_err_too_big);
++            case EMPTY:
++                return res.getString(R.string.theme_err_empty);
++            case UNSUPPORTED:
++                return res.getString(R.string.theme_err_unsupported);
++            case STORAGE:
++                return res.getString(R.string.theme_err_storage);
++            default:
++                return res.getString(R.string.theme_err_unreadable);
++        }
++    }
++
++    static String summary(Resources res, Result result) {
++        return result.kind == ThemeImport.Kind.IMAGE
++                ? res.getString(R.string.theme_import_image_ok)
++                : res.getString(R.string.theme_import_ok, result.files);
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/ThemeReceiveActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/ThemeReceiveActivity.java
+new file mode 100644
+index 0000000..b9fe48a
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/ThemeReceiveActivity.java
+@@ -0,0 +1,105 @@
++package com.gathin.tvhome;
++
++import android.app.Activity;
++import android.os.Bundle;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.WindowManager;
++import android.widget.TextView;
++
++import java.io.IOException;
++import java.util.List;
++
++public class ThemeReceiveActivity extends Activity {
++    private TextView address;
++    private TextView pinLabel;
++    private TextView pinText;
++    private TextView log;
++    private ThemeServer server;
++    private boolean idleStopped;
++    private final StringBuilder lines = new StringBuilder();
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        setContentView(R.layout.activity_theme_receive);
++        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        address = findViewById(R.id.receiveAddress);
++        pinLabel = findViewById(R.id.receivePinLabel);
++        pinText = findViewById(R.id.receivePin);
++        log = findViewById(R.id.receiveLog);
++    }
++
++    @Override
++    protected void onStart() {
++        super.onStart();
++        startServer();
++    }
++
++    @Override
++    protected void onStop() {
++        super.onStop();
++        stopServer();
++    }
++
++    private void startServer() {
++        stopServer();
++        List<String> addresses = ThemeServer.localAddresses();
++        if (addresses.isEmpty()) {
++            showProblem(R.string.theme_receive_no_network);
++            return;
++        }
++        idleStopped = false;
++        String pin = ThemeServer.newPin();
++        ThemeServer candidate = new ThemeServer(this, pin, (name, ok, message) -> runOnUiThread(() -> {
++            lines.append(ok ? "\u2713 " : "\u2717 ").append(name).append(": ").append(message).append('\n');
++            log.setText(lines.toString().trim());
++            log.setVisibility(View.VISIBLE);
++        }));
++        try {
++            candidate.setOnIdle(() -> runOnUiThread(() -> {
++                if (server != candidate) return;
++                server = null;
++                idleStopped = true;
++                showProblem(R.string.theme_receive_idle);
++            }));
++            int port = candidate.start();
++            server = candidate;
++            StringBuilder urls = new StringBuilder();
++            for (String ip : addresses) {
++                if (urls.length() > 0) urls.append('\n');
++                urls.append("http://").append(ip).append(':').append(port);
++            }
++            address.setText(urls.toString());
++            pinText.setText(pin);
++            pinLabel.setVisibility(View.VISIBLE);
++            pinText.setVisibility(View.VISIBLE);
++        } catch (IOException e) {
++            showProblem(R.string.theme_receive_start_failed);
++        }
++    }
++
++    @Override
++    public boolean onKeyDown(int keyCode, KeyEvent event) {
++        boolean ok = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
++                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER || keyCode == KeyEvent.KEYCODE_BUTTON_A;
++        if (ok && idleStopped) {
++            startServer();
++            return true;
++        }
++        return super.onKeyDown(keyCode, event);
++    }
++
++    private void showProblem(int message) {
++        address.setText(message);
++        pinLabel.setVisibility(View.GONE);
++        pinText.setVisibility(View.GONE);
++    }
++
++    private void stopServer() {
++        if (server != null) {
++            server.stop();
++            server = null;
++        }
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/ThemeServer.java b/launcher/app/src/main/java/com/gathin/tvhome/ThemeServer.java
+new file mode 100644
+index 0000000..33d1f15
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/ThemeServer.java
+@@ -0,0 +1,425 @@
++package com.gathin.tvhome;
++
++import android.content.Context;
++import android.content.res.Resources;
++
++import org.json.JSONObject;
++
++import java.io.BufferedInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.Inet4Address;
++import java.net.InetAddress;
++import java.net.NetworkInterface;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.net.SocketException;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Enumeration;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++final class ThemeServer {
++    interface Listener {
++        void onReceived(String fileName, boolean ok, String message);
++    }
++
++    static final int FIRST_PORT = 8080;
++    static final int LAST_PORT = 8089;
++    static final int MAX_FAILED_PINS = 5;
++    private static final int MAX_LINE = 8192;
++    private static final int MAX_HEADERS = 60;
++    private static final int TIMEOUT_MS = 30_000;
++    private static final int BACKLOG = 8;
++    private static final int MAX_QUEUED = 8;
++    private static final int MAX_ACCEPT_FAILURES = 25;
++    static final long IDLE_TIMEOUT_MS = 10L * 60 * 1000;
++    private static final long MAX_DRAIN_BYTES = 64L * 1024 * 1024;
++
++    private final Context app;
++    private final String pin;
++    private final Listener listener;
++    private final AtomicInteger failedPins = new AtomicInteger();
++    private final Object importLock = new Object();
++    private ExecutorService pool;
++    private ServerSocket server;
++    private volatile boolean stopped;
++    private final long idleMillis;
++    private final AtomicInteger active = new AtomicInteger();
++    private volatile long lastActivity = nowMillis();
++    private volatile Runnable onIdle;
++
++    ThemeServer(Context ctx, String pin, Listener listener) {
++        this(ctx, pin, listener, IDLE_TIMEOUT_MS);
++    }
++
++    ThemeServer(Context ctx, String pin, Listener listener, long idleMillis) {
++        this.app = ctx.getApplicationContext();
++        this.pin = pin;
++        this.listener = listener;
++        this.idleMillis = idleMillis;
++    }
++
++    void setOnIdle(Runnable onIdle) {
++        this.onIdle = onIdle;
++    }
++
++    private static long nowMillis() {
++        return System.nanoTime() / 1_000_000L;
++    }
++
++    static boolean idleExpired(long now, long lastActivity, long idleMillis, int activeConnections) {
++        return activeConnections == 0 && now - lastActivity >= idleMillis;
++    }
++
++    static String newPin() {
++        return String.format(Locale.ROOT, "%06d", new SecureRandom().nextInt(1_000_000));
++    }
++
++    int start() throws IOException {
++        IOException last = null;
++        for (int port = FIRST_PORT; port <= LAST_PORT; port++) {
++            try {
++                server = new ServerSocket(port, BACKLOG);
++                break;
++            } catch (IOException e) {
++                last = e;
++            }
++        }
++        if (server == null) throw last != null ? last : new IOException("no free port");
++        pool = new ThreadPoolExecutor(3, 3, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_QUEUED), r -> {
++            Thread t = new Thread(r, "theme-server");
++            t.setDaemon(true);
++            return t;
++        });
++        Thread acceptor = new Thread(() -> {
++            int failures = 0;
++            while (!stopped) {
++                Socket socket = null;
++                try {
++                    socket = server.accept();
++                    failures = 0;
++                    final Socket accepted = socket;
++                    pool.execute(() -> handle(accepted));
++                } catch (RejectedExecutionException busy) {
++                    closeQuietly(socket);
++                } catch (IOException | RuntimeException e) {
++                    closeQuietly(socket);
++                    if (stopped || ++failures > MAX_ACCEPT_FAILURES) return;
++                    try {
++                        Thread.sleep(200);
++                    } catch (InterruptedException interrupted) {
++                        return;
++                    }
++                }
++            }
++        }, "theme-server-accept");
++        acceptor.setDaemon(true);
++        acceptor.start();
++        lastActivity = nowMillis();
++        Thread watchdog = new Thread(() -> {
++            while (!stopped) {
++                long now = nowMillis();
++                if (idleExpired(now, lastActivity, idleMillis, active.get())) {
++                    stop();
++                    Runnable done = onIdle;
++                    if (done != null) done.run();
++                    return;
++                }
++                long wait = active.get() > 0 ? 1000 : idleMillis - (now - lastActivity);
++                try {
++                    Thread.sleep(Math.max(100, Math.min(wait, 5000)));
++                } catch (InterruptedException interrupted) {
++                    return;
++                }
++            }
++        }, "theme-server-idle");
++        watchdog.setDaemon(true);
++        watchdog.start();
++        return server.getLocalPort();
++    }
++
++    private static void closeQuietly(Socket socket) {
++        if (socket == null) return;
++        try {
++            socket.close();
++        } catch (IOException ignored) {
++        }
++    }
++
++    void stop() {
++        stopped = true;
++        try {
++            if (server != null) server.close();
++        } catch (IOException ignored) {
++        }
++        if (pool != null) pool.shutdownNow();
++    }
++
++    static List<String> localAddresses() {
++        List<String> found = new ArrayList<>();
++        try {
++            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
++            if (interfaces == null) return found;
++            for (NetworkInterface nif : Collections.list(interfaces)) {
++                if (!nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
++                for (InetAddress address : Collections.list(nif.getInetAddresses())) {
++                    if (address instanceof Inet4Address && address.isSiteLocalAddress()) found.add(address.getHostAddress());
++                }
++            }
++        } catch (SocketException ignored) {
++        }
++        return found;
++    }
++
++    static boolean isLocalClient(InetAddress a) {
++        if (a == null) return false;
++        if (a.isSiteLocalAddress() || a.isLoopbackAddress() || a.isLinkLocalAddress()) return true;
++        byte[] raw = a.getAddress();
++        return raw.length == 16 && (raw[0] & 0xFE) == 0xFC;
++    }
++
++    private void handle(Socket socket) {
++        active.incrementAndGet();
++        lastActivity = nowMillis();
++        try {
++            serve(socket);
++        } finally {
++            lastActivity = nowMillis();
++            active.decrementAndGet();
++        }
++    }
++
++    private void serve(Socket socket) {
++        try (Socket s = socket) {
++            s.setSoTimeout(TIMEOUT_MS);
++            if (!isLocalClient(s.getInetAddress())) return;
++            InputStream in = new BufferedInputStream(s.getInputStream());
++            OutputStream out = s.getOutputStream();
++            String request = readLine(in);
++            if (request == null) return;
++            String[] parts = request.split(" ");
++            if (parts.length < 2) {
++                respond(out, 400, "Bad Request", "text/plain", "bad request");
++                return;
++            }
++            Map<String, String> headers = readHeaders(in);
++            if (headers == null) {
++                respond(out, 431, "Request Header Fields Too Large", "text/plain", "too many headers");
++                return;
++            }
++            String method = parts[0];
++            String path = parts[1];
++            int query = path.indexOf('?');
++            if (query >= 0) path = path.substring(0, query);
++            Resources res = app.getResources();
++            if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
++                respond(out, 200, "OK", "text/html", page(res));
++            } else if ("GET".equals(method) && "/favicon.ico".equals(path)) {
++                respond(out, 204, "No Content", "text/plain", "");
++            } else if ("POST".equals(method) && "/upload".equals(path)) {
++                upload(in, out, headers, res);
++            } else {
++                respond(out, 404, "Not Found", "text/plain", "not found");
++            }
++        } catch (IOException | RuntimeException ignored) {
++        }
++    }
++
++    private void upload(InputStream in, OutputStream out, Map<String, String> headers, Resources res) throws IOException {
++        long length = parseLength(headers.get("content-length"));
++        if (failedPins.get() >= MAX_FAILED_PINS) {
++            refuse(in, out, length, 429, "Too Many Requests", null, res.getString(R.string.theme_web_locked));
++            return;
++        }
++        String sent = headers.get("x-pin");
++        if (sent == null || !MessageDigest.isEqual(sent.trim().getBytes(StandardCharsets.UTF_8), pin.getBytes(StandardCharsets.UTF_8))) {
++            failedPins.incrementAndGet();
++            refuse(in, out, length, 403, "Forbidden", null, res.getString(R.string.theme_web_wrong_pin));
++            return;
++        }
++        String name = fileName(headers.get("x-file-name"));
++        ThemeImport.Kind kind = ThemeImport.kind(name);
++        if (kind == ThemeImport.Kind.UNKNOWN) {
++            refuse(in, out, length, 415, "Unsupported Media Type", name, ThemeIntake.message(res, ThemeImport.Problem.UNSUPPORTED));
++            return;
++        }
++        if (length < 0) {
++            respond(out, 411, "Length Required", "text/plain", "length required");
++            return;
++        }
++        if (length == 0) {
++            refuse(in, out, 0, 400, "Bad Request", name, ThemeIntake.message(res, ThemeImport.Problem.EMPTY));
++            return;
++        }
++        if (length > ThemeImport.maxBytes(kind)) {
++            refuse(in, out, length, 413, "Payload Too Large", name, ThemeIntake.message(res, ThemeImport.Problem.TOO_BIG));
++            return;
++        }
++        File temp = new File(app.getCacheDir(), "theme-up-" + System.nanoTime() + ".tmp");
++        try {
++            ThemeIntake.copy(new Limited(in, length), temp, length);
++            if (temp.length() != length) {
++                refuse(in, out, 0, 400, "Bad Request", name, ThemeIntake.message(res, ThemeImport.Problem.UNREADABLE));
++                return;
++            }
++            ThemeIntake.Result result;
++            synchronized (importLock) {
++                result = ThemeIntake.ingest(app, temp, name);
++            }
++            if (listener != null) listener.onReceived(name, true, ThemeIntake.summary(res, result));
++            respond(out, 200, "OK", "text/plain", ThemeIntake.summary(res, result));
++        } catch (ThemeImport.ImportException e) {
++            String message = ThemeIntake.message(res, e.problem);
++            if (listener != null) listener.onReceived(name, false, message);
++            respond(out, 400, "Bad Request", "text/plain", message);
++        } finally {
++            temp.delete();
++        }
++    }
++
++    private void refuse(InputStream in, OutputStream out, long pending, int code, String reason, String name, String message)
++            throws IOException {
++        if (name != null && listener != null) listener.onReceived(name, false, message);
++        respond(out, code, reason, "text/plain", message);
++        long left = Math.min(Math.max(pending, 0), MAX_DRAIN_BYTES);
++        byte[] buffer = new byte[16 * 1024];
++        try {
++            while (left > 0) {
++                int n = in.read(buffer, 0, (int) Math.min(buffer.length, left));
++                if (n < 0) break;
++                left -= n;
++            }
++        } catch (IOException ignored) {
++        }
++    }
++
++    static String fileName(String header) {
++        if (header == null) return "";
++        String name;
++        try {
++            name = URLDecoder.decode(header, "UTF-8");
++        } catch (Exception e) {
++            return "";
++        }
++        name = name.replace('\\', '/');
++        return name.substring(name.lastIndexOf('/') + 1).trim();
++    }
++
++    private static long parseLength(String header) {
++        if (header == null) return -1;
++        try {
++            long n = Long.parseLong(header.trim());
++            return n < 0 ? -1 : n;
++        } catch (NumberFormatException e) {
++            return -1;
++        }
++    }
++
++    private static Map<String, String> readHeaders(InputStream in) throws IOException {
++        Map<String, String> headers = new HashMap<>();
++        for (int i = 0; i <= MAX_HEADERS; i++) {
++            String line = readLine(in);
++            if (line == null) return headers;
++            if (line.isEmpty()) return headers;
++            int colon = line.indexOf(':');
++            if (colon > 0) headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT), line.substring(colon + 1).trim());
++        }
++        return null;
++    }
++
++    private static String readLine(InputStream in) throws IOException {
++        ByteArrayOutputStream line = new ByteArrayOutputStream();
++        int c;
++        while ((c = in.read()) >= 0) {
++            if (c == '\n') break;
++            if (c != '\r') line.write(c);
++            if (line.size() > MAX_LINE) throw new IOException("line too long");
++        }
++        if (c < 0 && line.size() == 0) return null;
++        return new String(line.toByteArray(), StandardCharsets.UTF_8);
++    }
++
++    private static void respond(OutputStream out, int code, String reason, String type, String body) throws IOException {
++        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++        String head = "HTTP/1.1 " + code + " " + reason + "\r\n"
++                + "Content-Type: " + type + "; charset=utf-8\r\n"
++                + "Content-Length: " + bytes.length + "\r\n"
++                + "Cache-Control: no-store\r\n"
++                + "Connection: close\r\n\r\n";
++        out.write(head.getBytes(StandardCharsets.US_ASCII));
++        out.write(bytes);
++        out.flush();
++    }
++
++    private static final class Limited extends InputStream {
++        private final InputStream in;
++        private long left;
++
++        Limited(InputStream in, long left) {
++            this.in = in;
++            this.left = left;
++        }
++
++        @Override
++        public int read() throws IOException {
++            if (left <= 0) return -1;
++            int b = in.read();
++            if (b >= 0) left--;
++            return b;
++        }
++
++        @Override
++        public int read(byte[] buffer, int offset, int count) throws IOException {
++            if (left <= 0) return -1;
++            int n = in.read(buffer, offset, (int) Math.min(count, left));
++            if (n > 0) left -= n;
++            return n;
++        }
++    }
++
++    static String page(Resources res) {
++        String sending = JSONObject.quote(res.getString(R.string.theme_web_sending));
++        return "<!doctype html><html><head><meta charset=\"utf-8\">"
++                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
++                + "<title>" + esc(res.getString(R.string.theme_web_title)) + "</title>"
++                + "<style>body{font-family:sans-serif;max-width:32em;margin:2em auto;padding:0 1em;background:#101419;color:#fff}"
++                + "input,button{font-size:1.1em;margin:.4em 0;width:100%;box-sizing:border-box;padding:.6em}"
++                + "button{background:#4dae6d;border:0;color:#fff;border-radius:.4em}button:disabled{opacity:.5}"
++                + "li{margin:.3em 0;word-break:break-all}</style></head><body>"
++                + "<h2>" + esc(res.getString(R.string.theme_web_title)) + "</h2>"
++                + "<p>" + esc(res.getString(R.string.theme_web_hint)) + "</p>"
++                + "<label>" + esc(res.getString(R.string.theme_web_pin_label)) + "</label>"
++                + "<input id=\"pin\" inputmode=\"numeric\" autocomplete=\"off\">"
++                + "<input id=\"f\" type=\"file\" multiple accept=\".json,.zip,image/*\">"
++                + "<button id=\"go\">" + esc(res.getString(R.string.theme_web_send)) + "</button><ul id=\"log\"></ul>"
++                + "<script>var go=document.getElementById('go'),log=document.getElementById('log');"
++                + "function add(t){var li=document.createElement('li');li.textContent=t;log.appendChild(li);}"
++                + "go.onclick=async function(){var pin=document.getElementById('pin').value.trim();"
++                + "var files=document.getElementById('f').files;if(!files.length)return;go.disabled=true;"
++                + "for(var i=0;i<files.length;i++){var f=files[i];add(" + sending + "+' '+f.name);"
++                + "try{var r=await fetch('/upload',{method:'POST',headers:{'X-Pin':pin,'X-File-Name':encodeURIComponent(f.name)},body:f});"
++                + "var t=await r.text();add((r.ok?'\\u2713 ':'\\u2717 ')+f.name+': '+t);if(r.status==403||r.status==429)break;}"
++                + "catch(e){add('\\u2717 '+f.name+': '+e);}}go.disabled=false;};</script></body></html>";
++    }
++
++    private static String esc(String text) {
++        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/WallpaperImport.java b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperImport.java
+new file mode 100644
+index 0000000..071f670
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperImport.java
+@@ -0,0 +1,122 @@
++package com.gathin.tvhome;
++
++import android.content.ContentResolver;
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Matrix;
++import android.media.ExifInterface;
++import android.net.Uri;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.Locale;
++
++final class WallpaperImport {
++    static final String PREFIX = "user_wallpaper_";
++
++    private static final long MAX_SOURCE_PIXELS = 200_000_000L;
++    private static final int JPEG_QUALITY = 90;
++
++    private WallpaperImport() {
++    }
++
++    static boolean isImported(String fileName) {
++        return fileName != null && fileName.startsWith(PREFIX);
++    }
++
++    interface Source {
++        InputStream open() throws IOException;
++    }
++
++    static String save(ContentResolver resolver, Uri uri, File folder, int screenW, int screenH) {
++        return save(() -> {
++            InputStream in = resolver.openInputStream(uri);
++            if (in == null) throw new IOException("no stream for " + uri);
++            return in;
++        }, folder, null, screenW, screenH);
++    }
++
++    static String save(Source source, File folder, String baseName, int screenW, int screenH) {
++        Bitmap bitmap = null;
++        Bitmap scaled = null;
++        try {
++            BitmapFactory.Options bounds = new BitmapFactory.Options();
++            bounds.inJustDecodeBounds = true;
++            try (InputStream in = source.open()) {
++                BitmapFactory.decodeStream(in, null, bounds);
++            }
++            int w = bounds.outWidth, h = bounds.outHeight;
++            if (w <= 0 || h <= 0 || (long) w * h > MAX_SOURCE_PIXELS) return null;
++
++            BitmapFactory.Options options = new BitmapFactory.Options();
++            options.inSampleSize = WallpaperSize.sampleSize(w, h, screenW, screenH);
++            try (InputStream in = source.open()) {
++                bitmap = BitmapFactory.decodeStream(in, null, options);
++            }
++            if (bitmap == null) return null;
++
++            int degrees = 0;
++            try (InputStream in = source.open()) {
++                degrees = rotationDegrees(new ExifInterface(in).getAttributeInt(
++                        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL));
++            } catch (IOException | RuntimeException ignored) {
++            }
++            boolean turned = degrees == 90 || degrees == 270;
++            int shownW = turned ? bitmap.getHeight() : bitmap.getWidth();
++            int shownH = turned ? bitmap.getWidth() : bitmap.getHeight();
++            int[] cover = WallpaperSize.coverScale(shownW, shownH, screenW, screenH);
++            float factor = cover == null ? 1f : (float) cover[1] / cover[0];
++            if (degrees != 0 || factor != 1f) {
++                Matrix matrix = new Matrix();
++                if (degrees != 0) matrix.postRotate(degrees);
++                if (factor != 1f) matrix.postScale(factor, factor);
++                scaled = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
++            }
++            Bitmap out = scaled != null ? scaled : bitmap;
++
++            if (!folder.isDirectory() && !folder.mkdirs()) return null;
++            String name = baseName != null ? baseName + ".jpg" : PREFIX + System.currentTimeMillis() + ".jpg";
++            File target = new File(folder, name);
++            File temp = new File(folder, name + ".part");
++            try (FileOutputStream fos = new FileOutputStream(temp)) {
++                if (!out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) return null;
++            }
++            if (!temp.renameTo(target)) {
++                temp.delete();
++                return null;
++            }
++            if (baseName == null) deleteOthers(folder, name);
++            return name;
++        } catch (IOException | RuntimeException | OutOfMemoryError e) {
++            return null;
++        } finally {
++            if (scaled != null) scaled.recycle();
++            if (bitmap != null) bitmap.recycle();
++        }
++    }
++
++    static int rotationDegrees(int exifOrientation) {
++        switch (exifOrientation) {
++            case ExifInterface.ORIENTATION_ROTATE_90:
++                return 90;
++            case ExifInterface.ORIENTATION_ROTATE_180:
++                return 180;
++            case ExifInterface.ORIENTATION_ROTATE_270:
++                return 270;
++            default:
++                return 0;
++        }
++    }
++
++    private static void deleteOthers(File folder, String keep) {
++        File[] files = folder.listFiles();
++        if (files == null) return;
++        for (File f : files) {
++            String n = f.getName().toLowerCase(Locale.ROOT);
++            if (f.getName().equals(keep)) continue;
++            if (n.startsWith(PREFIX) && (n.endsWith(".jpg") || n.endsWith(".part"))) f.delete();
++        }
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/WallpaperPlayer.java b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperPlayer.java
+index 5a50859..23e2a03 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/WallpaperPlayer.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperPlayer.java
+@@ -100,6 +100,9 @@ final class WallpaperPlayer {
+         }
+     }
+ 
++    private static boolean sessionStarted;
++    private boolean pickUncommitted;
++
+     /**
+      * The picture Home opens with is decoded right here, on the main thread, as the single wallpaper always was:
+      * Home's first frame already has it instead of drawing the plain colour and the picture popping in later.
+@@ -109,7 +112,11 @@ final class WallpaperPlayer {
+         String previous = preferences.getString("image", "");
+         List<File> playable = playable();
+         File first = WallpaperRotation.find(playable, previous);
+-        if (first == null) first = WallpaperRotation.pick(playable, previous, order, random);
++        boolean newSession = !sessionStarted;
++        sessionStarted = true;
++        boolean fresh = WallpaperRotation.pickAtStart(newSession, first, preferences.getLong("changed", 0),
++                System.currentTimeMillis(), interval);
++        if (fresh) first = WallpaperRotation.pick(playable, previous, order, random);
+         while (first != null) {
+             Bitmap bitmap = decode(first);
+             if (bitmap != null) {
+@@ -119,8 +126,12 @@ final class WallpaperPlayer {
+                 displayed = first.getName();
+                 showCaption(false);
+                 long now = System.currentTimeMillis();
+-                if (!displayed.equals(previous) && WallpaperRotation.clockSet(now)) {
+-                    preferences.edit().putString("image", displayed).putLong("changed", now).apply();
++                if (fresh || !displayed.equals(previous)) {
++                    if (WallpaperRotation.clockSet(now)) {
++                        preferences.edit().putString("image", displayed).putLong("changed", now).apply();
++                    } else {
++                        pickUncommitted = true;
++                    }
+                 }
+                 return;
+             }
+@@ -172,6 +183,11 @@ final class WallpaperPlayer {
+         // Before network time arrives a TV without a clock battery reads 1970: changing now would flip the picture
+         // at boot and again once the clock is set. The picture from showFirst stays until the time is real.
+         if (!WallpaperRotation.clockSet(System.currentTimeMillis()) && !displayed.isEmpty()) return;
++        if (pickUncommitted) {
++            pickUncommitted = false;
++            preferences.edit().putString("image", displayed).putLong("changed", System.currentTimeMillis()).apply();
++            return;
++        }
+         String previous = preferences.getString("image", "");
+         // A picture outside the time of day's group (the group changed) is replaced at once, not after the interval.
+         List<File> playable = playable();
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/WallpaperRotation.java b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperRotation.java
+index 0d158bf..22d9aea 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/WallpaperRotation.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/WallpaperRotation.java
+@@ -91,6 +91,10 @@ final class WallpaperRotation {
+         return now >= MainActivity.TIME_VALID_AFTER_MS;
+     }
+ 
++    static boolean pickAtStart(boolean newSession, File current, long changed, long now, long interval) {
++        return newSession || current == null || (clockSet(now) && due(changed, now, interval));
++    }
++
+     static boolean due(long previous, long now, long interval) {
+         // The minute tick is a Handler postDelayed, so it drifts by tens of milliseconds and often lands a few
+         // hundred short of the interval. Compared exactly, that pass is skipped and the picture waits a whole
+diff --git a/launcher/app/src/main/res/layout/activity_launcher_settings.xml b/launcher/app/src/main/res/layout/activity_launcher_settings.xml
+index 601a7de..aa3d98a 100644
+--- a/launcher/app/src/main/res/layout/activity_launcher_settings.xml
++++ b/launcher/app/src/main/res/layout/activity_launcher_settings.xml
+@@ -107,11 +107,75 @@
+             <TextView android:id="@+id/clock24" style="@style/SettingsColumnChoice" android:text="@string/clock_format_24" />
+         </LinearLayout>
+ 
++        <TextView
++            android:id="@+id/dockOnlyChoice"
++            style="@style/SettingsRow"
++            android:layout_marginTop="28dp" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:text="@string/dock_only_hint"
++            android:textColor="#FFACB8C1"
++            android:textSize="14sp" />
++
++        <TextView
++            android:id="@+id/dockDownLabel"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="18dp"
++            android:textColor="#FFFFFFFF"
++            android:textSize="20sp" />
++
++        <SeekBar
++            android:id="@+id/dockDownSlider"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="10dp"
++            android:background="@drawable/settings_choice_bg"
++            android:focusable="true"
++            android:max="60"
++            android:paddingStart="24dp"
++            android:paddingEnd="24dp"
++            android:paddingTop="14dp"
++            android:paddingBottom="14dp"
++            android:progressTint="#FF4DAE6D"
++            android:thumbTint="#FFB9E7C7" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:text="@string/dock_position_hint"
++            android:textColor="#FFACB8C1"
++            android:textSize="14sp" />
++
+         <TextView
+             android:id="@+id/wallpaperChoice"
+             style="@style/SettingsRow"
+             android:layout_marginTop="28dp" />
+ 
++        <TextView
++            android:id="@+id/importThemeChoice"
++            style="@style/SettingsRow"
++            android:layout_marginTop="10dp"
++            android:text="@string/theme_import" />
++
++        <TextView
++            android:id="@+id/receiveThemeChoice"
++            style="@style/SettingsRow"
++            android:layout_marginTop="10dp"
++            android:text="@string/theme_receive" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:text="@string/theme_import_hint"
++            android:textColor="#FFACB8C1"
++            android:textSize="14sp" />
++
+         <TextView
+             android:id="@+id/animationsChoice"
+             style="@style/SettingsRow"
+@@ -156,6 +220,7 @@
+             android:layout_marginTop="28dp"
+             android:text="@string/home_settings" />
+ 
++
+         <TextView
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
+diff --git a/launcher/app/src/main/res/layout/activity_theme_receive.xml b/launcher/app/src/main/res/layout/activity_theme_receive.xml
+new file mode 100644
+index 0000000..cee04c2
+--- /dev/null
++++ b/launcher/app/src/main/res/layout/activity_theme_receive.xml
+@@ -0,0 +1,79 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="#FF101419"
++    android:fillViewport="true">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="vertical"
++        android:paddingStart="72dp"
++        android:paddingEnd="72dp"
++        android:paddingTop="38dp"
++        android:paddingBottom="38dp">
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/theme_receive_title"
++            android:textColor="#FFFFFFFF"
++            android:textSize="34sp" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="18dp"
++            android:text="@string/theme_receive_intro"
++            android:textColor="#FFACB8C1"
++            android:textSize="18sp" />
++
++        <TextView
++            android:id="@+id/receiveAddress"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="14dp"
++            android:textColor="#FFB9E7C7"
++            android:textSize="38sp"
++            android:fontFamily="monospace" />
++
++        <TextView
++            android:id="@+id/receivePinLabel"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="26dp"
++            android:text="@string/theme_receive_pin"
++            android:textColor="#FFACB8C1"
++            android:textSize="18sp"
++            android:visibility="gone" />
++
++        <TextView
++            android:id="@+id/receivePin"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="4dp"
++            android:letterSpacing="0.2"
++            android:textColor="#FFFFFFFF"
++            android:textSize="56sp"
++            android:fontFamily="monospace"
++            android:visibility="gone" />
++
++        <TextView
++            android:id="@+id/receiveLog"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="26dp"
++            android:textColor="#FFFFFFFF"
++            android:textSize="18sp"
++            android:visibility="gone" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="26dp"
++            android:text="@string/theme_receive_hint"
++            android:textColor="#FFACB8C1"
++            android:textSize="14sp" />
++    </LinearLayout>
++</ScrollView>
+diff --git a/launcher/app/src/main/res/values-vi/strings.xml b/launcher/app/src/main/res/values-vi/strings.xml
+index fe5cf99..6e2f088 100644
+--- a/launcher/app/src/main/res/values-vi/strings.xml
++++ b/launcher/app/src/main/res/values-vi/strings.xml
+@@ -11,11 +11,10 @@
+     <string name="live_tv">Truyền hình</string>
+     <string name="no_inputs">Không tìm thấy nguồn vào</string>
+     <string name="more_inputs">Nguồn vào khác</string>
+-    <!-- Vietnamese greets the same way at any hour. -->
+-    <string name="good_morning">Xin chào</string>
+-    <string name="good_afternoon">Xin chào</string>
+-    <string name="good_evening">Xin chào</string>
+-    <string name="good_night">Xin chào</string>
++    <string name="good_morning">Chào buổi sáng</string>
++    <string name="good_afternoon">Chào buổi chiều</string>
++    <string name="good_evening">Chào buổi tối</string>
++    <string name="good_night">Chúc ngủ ngon</string>
+     <string name="ethernet">Ethernet</string>
+     <string name="offline">Mất mạng</string>
+     <string name="not_available">TV này không hỗ trợ</string>
+@@ -128,4 +127,40 @@
+     <string name="clock_format_system">Hệ thống</string>
+     <string name="clock_format_12">12 giờ</string>
+     <string name="clock_format_24">24 giờ</string>
++    <string name="dock_only_state">Chỉ hiện dock: %1$s</string>
++    <string name="dock_only_hint">Ẩn toàn bộ các hàng dưới dock. Mở các ứng dụng còn lại bằng nút Thư viện ứng dụng ở trên cùng (tự động hiện).</string>
++    <string name="dock_position_state">Hạ dock xuống: %1$d dp</string>
++    <string name="dock_position_off">Hạ dock xuống: tắt</string>
++    <string name="dock_position_hint">Dời dock xuống gần mép dưới màn hình. Các hàng dưới dock sẽ bị đẩy ra ngoài màn hình; bật Chỉ hiện dock để ẩn hẳn chúng.</string>
++    <string name="wallpaper_pick_image">Chọn ảnh từ bộ nhớ…</string>
++    <string name="wallpaper_custom">Ảnh bạn đã chọn</string>
++    <string name="wallpaper_pick_unavailable">TV này không có trình chọn tệp. Hãy chép ảnh vào thư mục wallpapers của launcher.</string>
++    <string name="wallpaper_pick_failed">Không dùng được ảnh này</string>
++    <string name="theme_import">Nhập theme từ tệp…</string>
++    <string name="theme_receive">Nhận theme từ điện thoại</string>
++    <string name="theme_import_hint">Theme là file config.json, file .zip kèm ảnh nền, hoặc một ảnh riêng. Không cần ADB.</string>
++    <string name="theme_import_unavailable">TV này không có trình chọn tệp. Hãy dùng mục Nhận theme từ điện thoại.</string>
++    <string name="theme_import_ok">Đã nhập theme (%1$d tệp)</string>
++    <string name="theme_import_image_ok">Đã thêm ảnh vào bộ sưu tập hình nền</string>
++    <string name="theme_import_failed">Không nhập được: %1$s</string>
++    <string name="theme_err_not_json">Đây không phải file config.json hợp lệ</string>
++    <string name="theme_err_too_big">Tệp quá lớn</string>
++    <string name="theme_err_empty">Tệp trống hoặc không chứa file theme nào</string>
++    <string name="theme_err_unreadable">Không đọc được tệp</string>
++    <string name="theme_err_unsupported">Hãy gửi config.json, file .zip hoặc ảnh (.jpg, .png, .webp)</string>
++    <string name="theme_err_storage">Không lưu được vào thư mục của launcher</string>
++    <string name="theme_receive_title">Nhận theme từ điện thoại</string>
++    <string name="theme_receive_intro">Trên điện thoại cùng mạng Wi-Fi, mở địa chỉ này bằng trình duyệt:</string>
++    <string name="theme_receive_pin">Mã PIN (nhập trên điện thoại)</string>
++    <string name="theme_receive_hint">Gửi config.json, file .zip theme hoặc ảnh nền. Nhấn Quay lại khi xong, launcher sẽ nạp lại theme. Chế độ nhận tự dừng sau 10 phút không dùng.</string>
++    <string name="theme_receive_idle">Đã tự dừng sau 10 phút không dùng. Nhấn OK để bật lại.</string>
++    <string name="theme_receive_no_network">TV chưa kết nối mạng</string>
++    <string name="theme_receive_start_failed">Không bật được chế độ nhận (cổng 8080 đến 8089 đang bận)</string>
++    <string name="theme_web_title">Gửi theme tới TV</string>
++    <string name="theme_web_hint">Chọn config.json, file .zip theme hoặc ảnh, nhập mã PIN hiện trên TV rồi bấm Gửi.</string>
++    <string name="theme_web_pin_label">Mã PIN</string>
++    <string name="theme_web_send">Gửi</string>
++    <string name="theme_web_sending">Đang gửi</string>
++    <string name="theme_web_wrong_pin">Sai mã PIN</string>
++    <string name="theme_web_locked">Sai PIN quá nhiều lần. Hãy đóng rồi mở lại màn hình này trên TV.</string>
+ </resources>
+diff --git a/launcher/app/src/main/res/values/strings.xml b/launcher/app/src/main/res/values/strings.xml
+index a6d426a..8f457d9 100644
+--- a/launcher/app/src/main/res/values/strings.xml
++++ b/launcher/app/src/main/res/values/strings.xml
+@@ -160,4 +160,40 @@
+     <string name="clock_format_system">System</string>
+     <string name="clock_format_12">12-hour</string>
+     <string name="clock_format_24">24-hour</string>
++    <string name="dock_only_state">Show only the dock: %1$s</string>
++    <string name="dock_only_hint">Hides every row under the dock. Open the other apps from the App library button at the top (it is shown automatically).</string>
++    <string name="dock_position_state">Lower the dock: %1$d dp</string>
++    <string name="dock_position_off">Lower the dock: off</string>
++    <string name="dock_position_hint">Moves the dock down towards the bottom edge of the screen. Rows under the dock are pushed off screen; turn on Show only the dock to hide them.</string>
++    <string name="wallpaper_pick_image">Choose a picture from storage…</string>
++    <string name="wallpaper_custom">Your picture</string>
++    <string name="wallpaper_pick_unavailable">This TV has no file picker. Copy pictures into the wallpapers folder of the launcher instead.</string>
++    <string name="wallpaper_pick_failed">That picture could not be used</string>
++    <string name="theme_import">Import theme from a file…</string>
++    <string name="theme_receive">Receive theme from a phone</string>
++    <string name="theme_import_hint">A theme is a config.json, a .zip of it with wallpapers, or a single picture. No ADB needed.</string>
++    <string name="theme_import_unavailable">This TV has no file picker. Use Receive theme from a phone instead.</string>
++    <string name="theme_import_ok">Theme imported (%1$d files)</string>
++    <string name="theme_import_image_ok">Picture added to the wallpaper collection</string>
++    <string name="theme_import_failed">Could not import: %1$s</string>
++    <string name="theme_err_not_json">That is not a valid config.json</string>
++    <string name="theme_err_too_big">The file is too large</string>
++    <string name="theme_err_empty">The file is empty or holds no theme files</string>
++    <string name="theme_err_unreadable">The file could not be read</string>
++    <string name="theme_err_unsupported">Send a config.json, a .zip or a picture (.jpg, .png, .webp)</string>
++    <string name="theme_err_storage">Could not save to the launcher folder</string>
++    <string name="theme_receive_title">Receive theme from a phone</string>
++    <string name="theme_receive_intro">On a phone on the same Wi-Fi, open this address in a browser:</string>
++    <string name="theme_receive_pin">PIN (type it on the phone)</string>
++    <string name="theme_receive_hint">Send config.json, a theme .zip or wallpapers. Press Back when done: the launcher then reloads the theme. Receiving stops by itself after 10 minutes without use.</string>
++    <string name="theme_receive_idle">Stopped after 10 minutes without use. Press OK to start again.</string>
++    <string name="theme_receive_no_network">The TV is not connected to a network</string>
++    <string name="theme_receive_start_failed">Could not start receiving (ports 8080 to 8089 are busy)</string>
++    <string name="theme_web_title">Send a theme to the TV</string>
++    <string name="theme_web_hint">Choose config.json, a theme .zip or pictures, type the PIN shown on the TV, then press Send.</string>
++    <string name="theme_web_pin_label">PIN</string>
++    <string name="theme_web_send">Send</string>
++    <string name="theme_web_sending">Sending</string>
++    <string name="theme_web_wrong_pin">Wrong PIN</string>
++    <string name="theme_web_locked">Too many wrong PINs. Close and reopen this screen on the TV.</string>
+ </resources>
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/HomeChoicesTest.java b/launcher/app/src/test/java/com/gathin/tvhome/HomeChoicesTest.java
+new file mode 100644
+index 0000000..981273c
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/HomeChoicesTest.java
+@@ -0,0 +1,19 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++
++import org.junit.Test;
++
++public class HomeChoicesTest {
++    @Test
++    public void dockDownIsClampedToTheSlidersRange() {
++        assertEquals(0, HomeChoices.clampDown(-5));
++        assertEquals(HomeChoices.DOCK_DOWN_MAX_DP, HomeChoices.clampDown(9999));
++        assertEquals(40, HomeChoices.clampDown(40));
++    }
++
++    @Test
++    public void dockDownSliderStepsDivideTheRange() {
++        assertEquals(0, HomeChoices.DOCK_DOWN_MAX_DP % HomeChoices.DOCK_DOWN_STEP_DP);
++    }
++}
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/ThemeImportTest.java b/launcher/app/src/test/java/com/gathin/tvhome/ThemeImportTest.java
+new file mode 100644
+index 0000000..b60d059
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/ThemeImportTest.java
+@@ -0,0 +1,219 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.net.InetAddress;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++
++public class ThemeImportTest {
++    private File dir;
++
++    @Before
++    public void setUp() throws IOException {
++        dir = Files.createTempDirectory("theme-import").toFile();
++    }
++
++    @After
++    public void tearDown() {
++        ThemeImport.deleteTree(dir);
++    }
++
++    private File write(String name, byte[] bytes) throws IOException {
++        File f = new File(dir.getParentFile(), "src-" + System.nanoTime() + "-" + name);
++        try (FileOutputStream out = new FileOutputStream(f)) {
++            out.write(bytes);
++        }
++        f.deleteOnExit();
++        return f;
++    }
++
++    private File zip(Map<String, String> entries) throws IOException {
++        File f = new File(dir.getParentFile(), "zip-" + System.nanoTime() + ".zip");
++        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(f))) {
++            for (Map.Entry<String, String> e : entries.entrySet()) {
++                out.putNextEntry(new ZipEntry(e.getKey()));
++                out.write(e.getValue().getBytes(StandardCharsets.UTF_8));
++                out.closeEntry();
++            }
++        }
++        f.deleteOnExit();
++        return f;
++    }
++
++    private static Map<String, String> entries(String... pairs) {
++        Map<String, String> m = new LinkedHashMap<>();
++        for (int i = 0; i < pairs.length; i += 2) m.put(pairs[i], pairs[i + 1]);
++        return m;
++    }
++
++    private void expect(ThemeImport.Problem problem, File source, String name) {
++        try {
++            ThemeImport.importFile(source, name, dir);
++            fail("expected " + problem);
++        } catch (ThemeImport.ImportException e) {
++            assertEquals(problem, e.problem);
++        } catch (IOException e) {
++            fail("wrong exception " + e);
++        }
++    }
++
++    private static String read(File f) throws IOException {
++        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
++    }
++
++    @Test
++    public void configJsonIsWrittenAsConfigJson() throws IOException {
++        ThemeImport.Outcome o = ThemeImport.importFile(write("mytheme.json", "{\"columns\":5}".getBytes(StandardCharsets.UTF_8)), "mytheme.json", dir);
++        assertTrue(o.config);
++        assertEquals(1, o.files);
++        assertEquals("{\"columns\":5}", read(new File(dir, "config.json")));
++        assertFalse(new File(dir, "config.json.part").exists());
++    }
++
++    @Test
++    public void aConfigThatIsNotJsonChangesNothing() throws IOException {
++        Files.write(new File(dir, "config.json").toPath(), "{\"old\":true}".getBytes(StandardCharsets.UTF_8));
++        expect(ThemeImport.Problem.NOT_JSON, write("x.json", "not json at all".getBytes(StandardCharsets.UTF_8)), "x.json");
++        assertEquals("{\"old\":true}", read(new File(dir, "config.json")));
++    }
++
++    @Test
++    public void aConfigOverSixtyFourKilobytesIsRefused() throws IOException {
++        byte[] big = new byte[(int) ThemeImport.MAX_CONFIG_BYTES + 1];
++        java.util.Arrays.fill(big, (byte) ' ');
++        expect(ThemeImport.Problem.TOO_BIG, write("big.json", big), "big.json");
++    }
++
++    @Test
++    public void zipFilesGoWhereTheThemeToolsPutThem() throws IOException {
++        File z = zip(entries("config.json", "{\"columns\":6}", "wallpapers/dusk.jpg", "JPG", "wallpapers/captions.txt", "dusk.jpg\tDusk",
++                "wallpaper.jpg", "JPG"));
++        ThemeImport.Outcome o = ThemeImport.importFile(z, "theme.zip", dir);
++        assertEquals(4, o.files);
++        assertTrue(o.config);
++        assertEquals("{\"columns\":6}", read(new File(dir, "config.json")));
++        assertTrue(new File(dir, "wallpapers/dusk.jpg").isFile());
++        assertTrue(new File(dir, "wallpapers/captions.txt").isFile());
++        assertTrue(new File(dir, "wallpaper.jpg").isFile());
++        assertFalse("the staging folder is removed", new File(dir, ThemeImport.STAGING).exists());
++    }
++
++    @Test
++    public void entriesThatAreNotThemeFilesAreSkippedAndCannotEscape() throws IOException {
++        File z = zip(entries("config.json", "{}", "../evil.txt", "x", "wallpapers/../evil.jpg", "x", "readme.txt", "x",
++                "/etc/passwd", "x", "wallpapers/.hidden.jpg", "x", "theme_revision", "forged"));
++        ThemeImport.Outcome o = ThemeImport.importFile(z, "theme.zip", dir);
++        assertEquals(1, o.files);
++        assertFalse(new File(dir.getParentFile(), "evil.txt").exists());
++        assertFalse(new File(dir, "evil.jpg").exists());
++        assertFalse(new File(dir, "readme.txt").exists());
++        assertFalse("an import must not forge a theme push", new File(dir, "theme_revision").exists());
++    }
++
++    @Test
++    public void aThemeZippedWithItsFolderIsReadAsIfWithoutIt() throws IOException {
++        File z = zip(entries("mytheme/config.json", "{\"a\":1}", "mytheme/wallpapers/a.png", "PNG"));
++        ThemeImport.importFile(z, "mytheme.zip", dir);
++        assertEquals("{\"a\":1}", read(new File(dir, "config.json")));
++        assertTrue(new File(dir, "wallpapers/a.png").isFile());
++    }
++
++    @Test
++    public void aZipWithABadConfigWritesNothing() throws IOException {
++        File z = zip(entries("wallpapers/a.jpg", "JPG", "config.json", "{broken"));
++        expect(ThemeImport.Problem.NOT_JSON, z, "theme.zip");
++        assertFalse(new File(dir, "wallpapers/a.jpg").exists());
++        assertFalse(new File(dir, "config.json").exists());
++    }
++
++    @Test
++    public void aZipWithNoThemeFilesIsEmpty() throws IOException {
++        expect(ThemeImport.Problem.EMPTY, zip(entries("notes.txt", "hello")), "theme.zip");
++    }
++
++    @Test
++    public void somethingThatIsNotAZipIsUnreadable() throws IOException {
++        expect(ThemeImport.Problem.UNREADABLE, write("fake.zip", "this is not a zip".getBytes(StandardCharsets.UTF_8)), "fake.zip");
++    }
++
++    @Test
++    public void unknownKindsAreUnsupported() throws IOException {
++        expect(ThemeImport.Problem.UNSUPPORTED, write("a.txt", new byte[]{1}), "a.txt");
++    }
++
++    @Test
++    public void newPicturesReplaceThoseOfTheOldThemeButNotTheOwnersOwn() throws IOException {
++        File wallpapers = new File(dir, "wallpapers");
++        assertTrue(wallpapers.mkdirs());
++        Files.write(new File(wallpapers, "old.jpg").toPath(), new byte[]{1});
++        Files.write(new File(wallpapers, WallpaperImport.PREFIX + "1.jpg").toPath(), new byte[]{1});
++        ThemeImport.importFile(zip(entries("wallpapers/new.jpg", "JPG")), "theme.zip", dir);
++        assertFalse(new File(wallpapers, "old.jpg").exists());
++        assertTrue(new File(wallpapers, "new.jpg").exists());
++        assertTrue(new File(wallpapers, WallpaperImport.PREFIX + "1.jpg").exists());
++    }
++
++    @Test
++    public void aZipWithoutPicturesLeavesTheCollectionAlone() throws IOException {
++        File wallpapers = new File(dir, "wallpapers");
++        assertTrue(wallpapers.mkdirs());
++        Files.write(new File(wallpapers, "keep.jpg").toPath(), new byte[]{1});
++        ThemeImport.importFile(zip(entries("config.json", "{}")), "theme.zip", dir);
++        assertTrue(new File(wallpapers, "keep.jpg").exists());
++    }
++
++    @Test
++    public void kindsFollowTheExtension() {
++        assertEquals(ThemeImport.Kind.CONFIG, ThemeImport.kind("Theme.JSON"));
++        assertEquals(ThemeImport.Kind.ZIP, ThemeImport.kind("theme.zip"));
++        assertEquals(ThemeImport.Kind.IMAGE, ThemeImport.kind("a.JPEG"));
++        assertEquals(ThemeImport.Kind.IMAGE, ThemeImport.kind("a.webp"));
++        assertEquals(ThemeImport.Kind.UNKNOWN, ThemeImport.kind("a.txt"));
++        assertEquals(ThemeImport.Kind.UNKNOWN, ThemeImport.kind(null));
++    }
++
++    @Test
++    public void pictureNamesBecomeNamesTheCollectionAccepts() {
++        assertEquals("IMG_2024_01", ThemeImport.imageBaseName("IMG 2024-01.jpg", 7).replace('-', '_'));
++        assertTrue(ThemeFiles.collectionImage(ThemeImport.imageBaseName("../../ảnh đẹp!.png", 7) + ".jpg"));
++        assertEquals("photo_7", ThemeImport.imageBaseName("???.png", 7));
++        assertEquals("a", ThemeImport.imageBaseName("C:\\pics\\a.jpg", 7));
++    }
++
++    @Test
++    public void uploadNamesAreReducedToTheirLastSegment() {
++        assertEquals("a b.zip", ThemeServer.fileName("..%2F..%2Fa%20b.zip"));
++        assertEquals("config.json", ThemeServer.fileName("config.json"));
++        assertEquals("", ThemeServer.fileName(null));
++    }
++
++    @Test
++    public void onlyClientsOnThisNetworkAreServed() throws Exception {
++        assertTrue(ThemeServer.isLocalClient(InetAddress.getByName("192.168.1.20")));
++        assertTrue(ThemeServer.isLocalClient(InetAddress.getByName("10.0.0.5")));
++        assertTrue(ThemeServer.isLocalClient(InetAddress.getByName("127.0.0.1")));
++        assertTrue(ThemeServer.isLocalClient(InetAddress.getByName("fd12:3456::1")));
++        assertFalse(ThemeServer.isLocalClient(InetAddress.getByName("8.8.8.8")));
++        assertFalse(ThemeServer.isLocalClient(null));
++    }
++
++    @Test
++    public void pinsHaveSixDigits() {
++        for (int i = 0; i < 50; i++) assertTrue(ThemeServer.newPin().matches("[0-9]{6}"));
++    }
++}
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/ThemeServerIdleTest.java b/launcher/app/src/test/java/com/gathin/tvhome/ThemeServerIdleTest.java
+new file mode 100644
+index 0000000..3674954
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/ThemeServerIdleTest.java
+@@ -0,0 +1,41 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class ThemeServerIdleTest {
++    private static final long TEN_MINUTES = 10L * 60 * 1000;
++
++    @Test
++    public void theLimitIsTenMinutes() {
++        assertEquals(TEN_MINUTES, ThemeServer.IDLE_TIMEOUT_MS);
++    }
++
++    @Test
++    public void notIdleBeforeTheTimeIsUp() {
++        assertFalse(ThemeServer.idleExpired(1_000, 0, TEN_MINUTES, 0));
++        assertFalse(ThemeServer.idleExpired(TEN_MINUTES - 1, 0, TEN_MINUTES, 0));
++    }
++
++    @Test
++    public void idleOnceTheTimeIsUp() {
++        assertTrue(ThemeServer.idleExpired(TEN_MINUTES, 0, TEN_MINUTES, 0));
++        assertTrue(ThemeServer.idleExpired(TEN_MINUTES * 3, 5, TEN_MINUTES, 0));
++    }
++
++    @Test
++    public void aTransferInProgressIsNeverIdle() {
++        assertFalse(ThemeServer.idleExpired(TEN_MINUTES * 5, 0, TEN_MINUTES, 1));
++        assertFalse(ThemeServer.idleExpired(TEN_MINUTES * 5, 0, TEN_MINUTES, 3));
++    }
++
++    @Test
++    public void aRecentRequestRestartsTheCount() {
++        long lastRequest = 9 * 60 * 1000;
++        assertFalse(ThemeServer.idleExpired(TEN_MINUTES + 1, lastRequest, TEN_MINUTES, 0));
++        assertTrue(ThemeServer.idleExpired(lastRequest + TEN_MINUTES, lastRequest, TEN_MINUTES, 0));
++    }
++}
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/WallpaperImportTest.java b/launcher/app/src/test/java/com/gathin/tvhome/WallpaperImportTest.java
+new file mode 100644
+index 0000000..70b7abb
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/WallpaperImportTest.java
+@@ -0,0 +1,25 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class WallpaperImportTest {
++    @Test
++    public void importedPicturesAreRecognisedByTheirName() {
++        assertTrue(WallpaperImport.isImported(WallpaperImport.PREFIX + "1700000000000.jpg"));
++        assertFalse(WallpaperImport.isImported("sunset.jpg"));
++        assertFalse(WallpaperImport.isImported(null));
++    }
++
++    @Test
++    public void exifOrientationTurnsThePictureUpright() {
++        assertEquals(0, WallpaperImport.rotationDegrees(1));
++        assertEquals(180, WallpaperImport.rotationDegrees(3));
++        assertEquals(90, WallpaperImport.rotationDegrees(6));
++        assertEquals(270, WallpaperImport.rotationDegrees(8));
++        assertEquals(0, WallpaperImport.rotationDegrees(0));
++    }
++}
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/WallpaperRotationTest.java b/launcher/app/src/test/java/com/gathin/tvhome/WallpaperRotationTest.java
+index 090b992..05bca16 100644
+--- a/launcher/app/src/test/java/com/gathin/tvhome/WallpaperRotationTest.java
++++ b/launcher/app/src/test/java/com/gathin/tvhome/WallpaperRotationTest.java
+@@ -139,6 +139,34 @@ public class WallpaperRotationTest {
+         assertTrue(WallpaperRotation.clockSet(1_797_465_600_000L));                // 2026-12-17
+     }
+ 
++    @Test
++    public void theFirstHomeOfAProcessAlwaysPicksANewPicture() {
++        long minute = 60_000L;
++        long now = MainActivity.TIME_VALID_AFTER_MS + 10 * minute;
++        File current = new File("a.jpg");
++        assertTrue(WallpaperRotation.pickAtStart(true, current, now - minute, now, 30 * minute));
++        assertTrue(WallpaperRotation.pickAtStart(true, current, now - minute, now, 0));
++        assertTrue(WallpaperRotation.pickAtStart(true, current, 0, 10 * minute, 30 * minute));
++    }
++
++    @Test
++    public void aRebuiltHomeKeepsThePictureUnlessItIsDueOrGone() {
++        long minute = 60_000L;
++        long t0 = MainActivity.TIME_VALID_AFTER_MS;
++        File current = new File("a.jpg");
++        assertFalse(WallpaperRotation.pickAtStart(false, current, t0 + 9 * minute, t0 + 10 * minute, 30 * minute));
++        assertFalse(WallpaperRotation.pickAtStart(false, current, t0, t0 + 10 * minute, 0));
++        assertTrue(WallpaperRotation.pickAtStart(false, current, t0 + 9 * minute, t0 + 40 * minute, 30 * minute));
++        assertTrue(WallpaperRotation.pickAtStart(false, null, t0 + 9 * minute, t0 + 10 * minute, 30 * minute));
++    }
++
++    @Test
++    public void aRebuiltHomeDoesNotRotateOnTheEpochBootClock() {
++        long minute = 60_000L;
++        File current = new File("a.jpg");
++        assertFalse(WallpaperRotation.pickAtStart(false, current, MainActivity.TIME_VALID_AFTER_MS, 40 * minute, 30 * minute));
++    }
++
+     private static List<String> names(List<File> files) {
+         String[] out = new String[files.size()];
+         for (int i = 0; i < out.length; i++) out[i] = files.get(i).getName();

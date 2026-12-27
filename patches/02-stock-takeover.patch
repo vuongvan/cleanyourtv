@@ -1,0 +1,474 @@
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java
+index ee44620..c3221ef 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeChoices.java
+@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
+ final class HomeChoices {
+     static final String DOCK_ONLY_KEY = "dock_only";
+     static final String DOCK_DOWN_KEY = "dock_down_dp";
++    static final String STOCK_REDIRECT_KEY = "stock_redirect";
+ 
+     static final int DOCK_DOWN_MAX_DP = 240;
+     static final int DOCK_DOWN_STEP_DP = 4;
+@@ -21,6 +22,10 @@ final class HomeChoices {
+         return prefs(ctx).getBoolean(DOCK_ONLY_KEY, false);
+     }
+ 
++    static boolean stockRedirect(Context ctx) {
++        return prefs(ctx).getBoolean(STOCK_REDIRECT_KEY, false);
++    }
++
+     static int dockDownDp(Context ctx) {
+         return clampDown(prefs(ctx).getInt(DOCK_DOWN_KEY, 0));
+     }
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
+index 3a199a5..4502343 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
+@@ -25,6 +25,7 @@ import android.widget.Toast;
+ 
+ import java.util.Collections;
+ import java.util.HashSet;
++import java.util.LinkedHashSet;
+ import java.util.Map;
+ import java.util.Set;
+ 
+@@ -68,6 +69,7 @@ public class HomeKeyService extends AccessibilityService {
+     private Map<Integer, String> holdAppKeys = Collections.emptyMap();
+     private Map<Integer, String> holdAppScancodes = Collections.emptyMap();
+ 
++    private SharedPreferences.OnSharedPreferenceChangeListener redirectListener;
+     /** Waits for the user to unlock when Android binds this service at boot; null once the config is read. */
+     private BroadcastReceiver unlockReceiver;
+     /** The stock launcher's HOME activities (stock_home_redirect), disabled ones included. */
+@@ -79,7 +81,7 @@ public class HomeKeyService extends AccessibilityService {
+             "android.intent.category.HOME.CC_MAIN",
+     };
+     /** stock_home_redirect, the stock launcher's package. */
+-    private String stockHomePackage = "";
++    private final Set<String> stockPackages = new HashSet<>();
+     /** Until this uptime a stock home window is one opened on purpose (voice search results), not a revived home. */
+     private long stockDeepLinkUntil;
+     /** power_on_home: the Live TV package to send back to Home, empty when off; armed until this uptime or a key. */
+@@ -163,6 +165,10 @@ public class HomeKeyService extends AccessibilityService {
+             }
+             standbyExit = null;
+         }
++        if (redirectListener != null) {
++            getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(redirectListener);
++            redirectListener = null;
++        }
+         if (gamepads != null) gamepads.stop();
+         if (consumeVolumeKeys) VolumeKeys.stop();
+         super.onDestroy();
+@@ -216,12 +222,15 @@ public class HomeKeyService extends AccessibilityService {
+         frontAppScancodes = RemoteKeys.parseFrontAppScancodes(config.appKeys);
+         boolean watchFront = !frontAppKeys.isEmpty() || !frontAppScancodes.isEmpty();
+         stockHome.clear();
+-        stockHomePackage = config.stockHomeRedirect;
+-        if (!config.stockHomeRedirect.isEmpty()) {
++        stockPackages.clear();
++        if (!config.stockHomeRedirect.isEmpty()) stockPackages.add(config.stockHomeRedirect);
++        if (HomeChoices.stockRedirect(this)) stockPackages.addAll(HomeTakeover.stockLauncherPackages(this));
++        watchRedirectSwitch();
++        for (String stockPackage : stockPackages) {
+             // Coocaa OS declares its home under HOME.CC / HOME.CC_MAIN and never under CATEGORY_HOME, so a
+             // CATEGORY_HOME-only lookup comes back empty and the whole redirect silently does nothing (#1351).
+             for (String category : STOCK_HOME_CATEGORIES) {
+-                Intent home = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(config.stockHomeRedirect);
++                Intent home = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(stockPackage);
+                 for (ResolveInfo ri : getPackageManager().queryIntentActivities(home, PackageManager.MATCH_DISABLED_COMPONENTS)) {
+                     stockHome.add(ri.activityInfo.name);
+                 }
+@@ -234,7 +243,7 @@ public class HomeKeyService extends AccessibilityService {
+             String bootHome = bootHomeActivity(
+                     systemProperty("persist.service.homepage.pkg"),
+                     systemProperty("persist.service.homepage.cls"),
+-                    config.stockHomeRedirect);
++                    stockPackage);
+             if (!bootHome.isEmpty()) stockHome.add(bootHome);
+         }
+         // power_on_home, off by default. Not with boot_to_live_tv, or with Live TV picked as the Open on start app:
+@@ -279,6 +288,15 @@ public class HomeKeyService extends AccessibilityService {
+         return false;
+     }
+ 
++
++    private void watchRedirectSwitch() {
++        if (redirectListener != null) return;
++        redirectListener = (prefs, key) -> {
++            if (HomeChoices.STOCK_REDIRECT_KEY.equals(key)) loadConfig();
++        };
++        getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(redirectListener);
++    }
++
+     private boolean isSettingsKey(KeyEvent event) {
+         if (event.getKeyCode() == KeyEvent.KEYCODE_SETTINGS) return true;
+         if (isSettingsScancode(event)) return true;
+@@ -396,7 +414,7 @@ public class HomeKeyService extends AccessibilityService {
+                 // cancels it.
+                 handler.postDelayed(stockHomeBack, STOCK_HOME_DELAY_MS);
+             }
+-        } else if (opensStockHome(window, cls.toString(), stockHomePackage)
++        } else if (opensStockHome(window, cls.toString(), stockPackages.contains(window) ? window : "")
+                 && (ASSISTANT_PACKAGE.equals(window) || isActivity(pkg, cls))) {
+             stockDeepLinkUntil = now + DEEP_LINK_WINDOW_MS;
+             handler.removeCallbacks(stockHomeBack);
+@@ -406,7 +424,7 @@ public class HomeKeyService extends AccessibilityService {
+             otherWindowSinceRedirect = true;
+             // Only another app's screen cancels a pending redirect. Panels closing do not: TV Settings sends a
+             // window event for its last pane about 100 ms after the stock home is already up.
+-            if (!stockHomePackage.equals(window) && isActivity(pkg, cls)) handler.removeCallbacks(stockHomeBack);
++            if (!stockPackages.contains(window) && isActivity(pkg, cls)) handler.removeCallbacks(stockHomeBack);
+         }
+     }
+ 
+@@ -459,7 +477,7 @@ public class HomeKeyService extends AccessibilityService {
+ 
+     /** A view or dialog of the stock launcher, not one of its activities: its home screen is still what is in front. */
+     private boolean isStockHomePanel(CharSequence pkg, CharSequence cls) {
+-        return pkg != null && cls != null && stockHomePackage.contentEquals(pkg) && !isActivity(pkg, cls);
++        return pkg != null && cls != null && stockPackages.contains(pkg.toString()) && !isActivity(pkg, cls);
+     }
+ 
+     private boolean isOwnHome(CharSequence pkg, CharSequence cls) {
+@@ -661,7 +679,7 @@ public class HomeKeyService extends AccessibilityService {
+         if (stockHome.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+         ResolveInfo home = getPackageManager().resolveActivity(
+                 new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
+-        return home != null && stockHomePackage.equals(home.activityInfo.packageName);
++        return home != null && stockPackages.contains(home.activityInfo.packageName);
+     }
+ 
+     @Override
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeTakeover.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeTakeover.java
+new file mode 100644
+index 0000000..6fef37d
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeTakeover.java
+@@ -0,0 +1,126 @@
++package com.gathin.tvhome;
++
++import android.Manifest;
++import android.app.Activity;
++import android.app.role.RoleManager;
++import android.content.ActivityNotFoundException;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.os.Build;
++import android.provider.Settings;
++import android.widget.Toast;
++
++import java.util.LinkedHashSet;
++import java.util.Set;
++import java.util.regex.Pattern;
++
++final class HomeTakeover {
++    private static final Pattern NOT_A_LAUNCHER = Pattern.compile("setup|wizard|provision|recovery|oobe|factory|fallback",
++            Pattern.CASE_INSENSITIVE);
++
++    static final int REQUEST_HOME_ROLE = 43;
++
++    private HomeTakeover() {
++    }
++
++    static boolean isStockCandidate(String packageName, boolean systemApp, String own) {
++        if (packageName == null || packageName.isEmpty() || packageName.equals(own) || "android".equals(packageName)) return false;
++        return systemApp && !NOT_A_LAUNCHER.matcher(packageName).find();
++    }
++
++    static Set<String> stockLauncherPackages(Context ctx) {
++        Set<String> found = new LinkedHashSet<>();
++        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
++        for (ResolveInfo ri : ctx.getPackageManager().queryIntentActivities(home, PackageManager.MATCH_DISABLED_COMPONENTS)) {
++            ApplicationInfo app = ri.activityInfo.applicationInfo;
++            boolean system = app != null && (app.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
++            if (isStockCandidate(ri.activityInfo.packageName, system, ctx.getPackageName())) found.add(ri.activityInfo.packageName);
++        }
++        return found;
++    }
++
++    static boolean isDefaultHome(Context ctx) {
++        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
++        ResolveInfo ri = ctx.getPackageManager().resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
++        return ri != null && ri.activityInfo != null && ctx.getPackageName().equals(ri.activityInfo.packageName);
++    }
++
++    static void requestDefaultHome(Activity activity) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            RoleManager roles = activity.getSystemService(RoleManager.class);
++            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_HOME)) {
++                if (roles.isRoleHeld(RoleManager.ROLE_HOME)) {
++                    Toast.makeText(activity, R.string.default_home_already, Toast.LENGTH_SHORT).show();
++                    return;
++                }
++                try {
++                    activity.startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_HOME), REQUEST_HOME_ROLE);
++                    return;
++                } catch (ActivityNotFoundException | SecurityException ignored) {
++                }
++            }
++        }
++        try {
++            activity.startActivity(new Intent(activity, HomeSettingsActivity.class));
++        } catch (ActivityNotFoundException | SecurityException unavailable) {
++            Toast.makeText(activity, R.string.not_available, Toast.LENGTH_LONG).show();
++        }
++    }
++
++    static boolean listHas(String list, String pkg, String cls) {
++        if (list == null) return false;
++        for (String entry : list.split(":")) {
++            int slash = entry.indexOf('/');
++            if (slash <= 0) continue;
++            String p = entry.substring(0, slash);
++            String c = entry.substring(slash + 1);
++            if (c.startsWith(".")) c = p + c;
++            if (p.equals(pkg) && c.equals(cls)) return true;
++        }
++        return false;
++    }
++
++    static String listWith(String list, String pkg, String cls) {
++        if (listHas(list, pkg, cls)) return list;
++        String entry = pkg + "/" + (cls.startsWith(pkg + ".") ? cls.substring(pkg.length()) : cls);
++        return list == null || list.isEmpty() || "null".equals(list) ? entry : list + ":" + entry;
++    }
++
++    static boolean serviceEnabled(Context ctx, Class<?> service) {
++        ContentResolver cr = ctx.getContentResolver();
++        try {
++            return Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
++                    && listHas(Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
++                    ctx.getPackageName(), service.getName());
++        } catch (RuntimeException e) {
++            return false;
++        }
++    }
++
++    static boolean enableService(Context ctx, Class<?> service) {
++        if (serviceEnabled(ctx, service)) return true;
++        if (ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return false;
++        try {
++            ContentResolver cr = ctx.getContentResolver();
++            String list = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
++            Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
++                    listWith(list, ctx.getPackageName(), service.getName()));
++            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
++            return serviceEnabled(ctx, service);
++        } catch (RuntimeException e) {
++            return false;
++        }
++    }
++
++    static void openAccessibilitySettings(Activity activity) {
++        try {
++            activity.startActivity(SystemSettings.intent(activity, Settings.ACTION_ACCESSIBILITY_SETTINGS));
++        } catch (ActivityNotFoundException | SecurityException unavailable) {
++            Toast.makeText(activity, R.string.not_available, Toast.LENGTH_LONG).show();
++        }
++    }
++}
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java b/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
+index 87a2559..d29a781 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/LauncherSettingsActivity.java
+@@ -42,6 +42,8 @@ public final class LauncherSettingsActivity extends Activity {
+     private TextView followThemeChoice;
+     private TextView openOnStartChoice;
+     private TextView dockOnlyChoice;
++    private TextView defaultHomeChoice;
++    private TextView stockRedirectChoice;
+     private TextView dockDownLabel;
+     private SeekBar dockDownSlider;
+     private static final int PICK_IMAGE_REQUEST = 41;
+@@ -53,6 +55,7 @@ public final class LauncherSettingsActivity extends Activity {
+     private boolean animations;
+     private boolean advancedEffects;
+     private boolean dockOnly;
++    private boolean stockRedirect;
+     private int dockDown;
+ 
+     @Override
+@@ -124,6 +127,24 @@ public final class LauncherSettingsActivity extends Activity {
+         }
+         dockOnly = HomeChoices.dockOnly(this);
+         dockDown = HomeChoices.dockDownDp(this);
++        stockRedirect = HomeChoices.stockRedirect(this);
++        defaultHomeChoice = findViewById(R.id.defaultHomeChoice);
++        defaultHomeChoice.setOnClickListener(v -> HomeTakeover.requestDefaultHome(this));
++        stockRedirectChoice = findViewById(R.id.stockRedirectChoice);
++        stockRedirectChoice.setOnClickListener(v -> {
++            stockRedirect = !stockRedirect;
++            choices.edit().putBoolean(HomeChoices.STOCK_REDIRECT_KEY, stockRedirect).apply();
++            if (stockRedirect && !HomeTakeover.serviceEnabled(this, HomeKeyService.class)) {
++                if (HomeTakeover.enableService(this, HomeKeyService.class)) {
++                    Toast.makeText(this, R.string.stock_redirect_enabled, Toast.LENGTH_SHORT).show();
++                } else {
++                    Toast.makeText(this, getString(R.string.stock_redirect_enable_hint, getString(R.string.home_key_name)),
++                            Toast.LENGTH_LONG).show();
++                    HomeTakeover.openAccessibilitySettings(this);
++                }
++            }
++            refresh();
++        });
+         dockOnlyChoice = findViewById(R.id.dockOnlyChoice);
+         dockOnlyChoice.setOnClickListener(v -> {
+             dockOnly = !dockOnly;
+@@ -205,8 +226,6 @@ public final class LauncherSettingsActivity extends Activity {
+             changed();
+             refresh();
+         });
+-        findViewById(R.id.defaultHomeChoice).setOnClickListener(v ->
+-                open(new Intent(this, HomeSettingsActivity.class)));
+         findViewById(R.id.tvSettingsChoice).setOnClickListener(v ->
+                 open(SystemSettings.intent(this, Settings.ACTION_SETTINGS)));
+         refresh();
+@@ -344,6 +363,12 @@ public final class LauncherSettingsActivity extends Activity {
+         Toast.makeText(this, R.string.wallpaper_pick_unavailable, Toast.LENGTH_LONG).show();
+     }
+ 
++    @Override
++    protected void onResume() {
++        super.onResume();
++        if (defaultHomeChoice != null) refresh();
++    }
++
+     @Override
+     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+         super.onActivityResult(requestCode, resultCode, data);
+@@ -472,6 +497,10 @@ public final class LauncherSettingsActivity extends Activity {
+                         : wallpaperCurrent != null ? wallpaperLabel(wallpaperCurrent)
+                         : getString(R.string.wallpaper_theme_default)));
+         openOnStartChoice.setText(getString(R.string.open_on_start_state, openOnStartLabel()));
++        defaultHomeChoice.setText(getString(R.string.default_home_state,
++                getString(HomeTakeover.isDefaultHome(this) ? R.string.default_home_yes : R.string.default_home_no)));
++        stockRedirectChoice.setText(getString(R.string.stock_redirect_state, getString(!stockRedirect ? R.string.off
++                : HomeTakeover.serviceEnabled(this, HomeKeyService.class) ? R.string.on : R.string.stock_redirect_waiting)));
+         dockOnlyChoice.setText(getString(R.string.dock_only_state, getString(dockOnly ? R.string.on : R.string.off)));
+         dockDownLabel.setText(dockDown == 0 ? getString(R.string.dock_position_off)
+                 : getString(R.string.dock_position_state, dockDown));
+diff --git a/launcher/app/src/main/res/layout/activity_launcher_settings.xml b/launcher/app/src/main/res/layout/activity_launcher_settings.xml
+index aa3d98a..e40422a 100644
+--- a/launcher/app/src/main/res/layout/activity_launcher_settings.xml
++++ b/launcher/app/src/main/res/layout/activity_launcher_settings.xml
+@@ -220,6 +220,18 @@
+             android:layout_marginTop="28dp"
+             android:text="@string/home_settings" />
+ 
++        <TextView
++            android:id="@+id/stockRedirectChoice"
++            style="@style/SettingsRow"
++            android:layout_marginTop="10dp" />
++
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:text="@string/stock_redirect_hint"
++            android:textColor="#FFACB8C1"
++            android:textSize="14sp" />
+ 
+         <TextView
+             android:layout_width="match_parent"
+diff --git a/launcher/app/src/main/res/values-vi/strings.xml b/launcher/app/src/main/res/values-vi/strings.xml
+index 6e2f088..d66a13b 100644
+--- a/launcher/app/src/main/res/values-vi/strings.xml
++++ b/launcher/app/src/main/res/values-vi/strings.xml
+@@ -163,4 +163,13 @@
+     <string name="theme_web_sending">Đang gửi</string>
+     <string name="theme_web_wrong_pin">Sai mã PIN</string>
+     <string name="theme_web_locked">Sai PIN quá nhiều lần. Hãy đóng rồi mở lại màn hình này trên TV.</string>
++    <string name="default_home_state">Màn hình chính mặc định: %1$s</string>
++    <string name="default_home_yes">launcher này</string>
++    <string name="default_home_no">chưa phải launcher này (bấm để đổi)</string>
++    <string name="default_home_already">Launcher này đã là màn hình chính mặc định</string>
++    <string name="stock_redirect_state">Thay launcher gốc: %1$s</string>
++    <string name="stock_redirect_waiting">bật, đang chờ dịch vụ trợ năng</string>
++    <string name="stock_redirect_enabled">Đã bật dịch vụ trợ năng</string>
++    <string name="stock_redirect_enable_hint">Hãy bật dịch vụ trợ năng %1$s rồi quay lại</string>
++    <string name="stock_redirect_hint">Không cần ADB. Mục màn hình chính mặc định nhờ Android đặt launcher này làm màn hình chính. Mục thay launcher gốc tự đưa TV về đây mỗi khi màn hình của launcher gốc hiện lên, lúc khởi động hoặc khi bấm Home; cần bật dịch vụ trợ năng tên Nút Home.</string>
+ </resources>
+diff --git a/launcher/app/src/main/res/values/strings.xml b/launcher/app/src/main/res/values/strings.xml
+index 8f457d9..4fc2eb6 100644
+--- a/launcher/app/src/main/res/values/strings.xml
++++ b/launcher/app/src/main/res/values/strings.xml
+@@ -196,4 +196,13 @@
+     <string name="theme_web_sending">Sending</string>
+     <string name="theme_web_wrong_pin">Wrong PIN</string>
+     <string name="theme_web_locked">Too many wrong PINs. Close and reopen this screen on the TV.</string>
++    <string name="default_home_state">Default home: %1$s</string>
++    <string name="default_home_yes">this launcher</string>
++    <string name="default_home_no">not this launcher (tap to change)</string>
++    <string name="default_home_already">This launcher is already the default home</string>
++    <string name="stock_redirect_state">Replace the stock launcher: %1$s</string>
++    <string name="stock_redirect_waiting">on, waiting for the helper</string>
++    <string name="stock_redirect_enabled">Helper switched on</string>
++    <string name="stock_redirect_enable_hint">Switch on the accessibility service %1$s, then come back</string>
++    <string name="stock_redirect_hint">No ADB needed. Default home asks Android to make this launcher the home screen. Replace the stock launcher sends the TV back here whenever the stock home screen comes up, at start-up or on Home; it needs the accessibility service named Home button to be on.</string>
+ </resources>
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/HomeTakeoverTest.java b/launcher/app/src/test/java/com/gathin/tvhome/HomeTakeoverTest.java
+new file mode 100644
+index 0000000..1580d1c
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/HomeTakeoverTest.java
+@@ -0,0 +1,55 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class HomeTakeoverTest {
++    private static final String OWN = "com.gathin.tvhome";
++
++    @Test
++    public void knownStockLaunchersAreCandidates() {
++        assertTrue(HomeTakeover.isStockCandidate("com.google.android.tvlauncher", true, OWN));
++        assertTrue(HomeTakeover.isStockCandidate("com.google.android.apps.tv.launcherx", true, OWN));
++        assertTrue(HomeTakeover.isStockCandidate("com.mitv.tvhome", true, OWN));
++    }
++
++    @Test
++    public void thisLauncherTheChooserAndNonSystemAppsAreNot() {
++        assertFalse(HomeTakeover.isStockCandidate(OWN, true, OWN));
++        assertFalse(HomeTakeover.isStockCandidate("android", true, OWN));
++        assertFalse(HomeTakeover.isStockCandidate("com.some.otherlauncher", false, OWN));
++        assertFalse(HomeTakeover.isStockCandidate(null, true, OWN));
++        assertFalse(HomeTakeover.isStockCandidate("", true, OWN));
++    }
++
++    @Test
++    public void setupAndRecoveryScreensAreLeftToRun() {
++        assertFalse(HomeTakeover.isStockCandidate("com.google.android.tungsten.setupwraith", true, OWN));
++        assertFalse(HomeTakeover.isStockCandidate("com.android.provision", true, OWN));
++        assertFalse(HomeTakeover.isStockCandidate("com.vendor.recoveryhome", true, OWN));
++    }
++
++    @Test
++    public void theEnabledListIsReadInBothForms() {
++        String list = "com.other/.Svc:com.gathin.tvhome/.HomeKeyService";
++        assertTrue(HomeTakeover.listHas(list, OWN, "com.gathin.tvhome.HomeKeyService"));
++        assertTrue(HomeTakeover.listHas("com.gathin.tvhome/com.gathin.tvhome.HomeKeyService", OWN, "com.gathin.tvhome.HomeKeyService"));
++        assertFalse(HomeTakeover.listHas("com.other/.Svc", OWN, "com.gathin.tvhome.HomeKeyService"));
++        assertFalse(HomeTakeover.listHas(null, OWN, "com.gathin.tvhome.HomeKeyService"));
++        assertFalse(HomeTakeover.listHas("com.gathin.tvhome/.InputKeyService", OWN, "com.gathin.tvhome.HomeKeyService"));
++    }
++
++    @Test
++    public void aServiceIsAppendedWithoutDroppingOthers() {
++        String cls = "com.gathin.tvhome.HomeKeyService";
++        assertEquals("com.gathin.tvhome/.HomeKeyService", HomeTakeover.listWith(null, OWN, cls));
++        assertEquals("com.gathin.tvhome/.HomeKeyService", HomeTakeover.listWith("null", OWN, cls));
++        assertEquals("com.gathin.tvhome/.HomeKeyService", HomeTakeover.listWith("", OWN, cls));
++        assertEquals("com.other/.Svc:com.gathin.tvhome/.HomeKeyService", HomeTakeover.listWith("com.other/.Svc", OWN, cls));
++        String already = "com.gathin.tvhome/.HomeKeyService:com.other/.Svc";
++        assertEquals(already, HomeTakeover.listWith(already, OWN, cls));
++    }
++}
